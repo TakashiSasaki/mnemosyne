@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import functools
 import inspect
+import json
 import logging
 import sys
 from typing import Optional
@@ -41,6 +42,25 @@ def apply_patches() -> str:
 
     mcp_server_mod._build_mcp_server = _patched_build_mcp_server
 
+    def _wrap_healthz(app):
+        async def _asgi_app(scope, receive, send):
+            if scope.get("type") == "http" and scope.get("path") == "/healthz" and scope.get("method") == "GET":
+                body = json.dumps({"status": "ok", "version": resolved_version}).encode("utf-8")
+                await send({
+                    "type": "http.response.start",
+                    "status": 200,
+                    "headers": [
+                        (b"content-type", b"application/json"),
+                        (b"cache-control", b"no-store"),
+                        (b"content-length", str(len(body)).encode("ascii")),
+                    ],
+                })
+                await send({"type": "http.response.body", "body": body})
+                return
+            await app(scope, receive, send)
+
+        return _asgi_app
+
     orig_config_init = uvicorn.Config.__init__
     sig = inspect.signature(orig_config_init)
 
@@ -49,6 +69,11 @@ def apply_patches() -> str:
         bound = sig.bind_partial(self, *args, **kwargs)
         if "server_header" not in bound.arguments:
             kwargs["server_header"] = False
+        if "app" in bound.arguments:
+            if "app" in kwargs:
+                kwargs["app"] = _wrap_healthz(kwargs["app"])
+            elif len(args) >= 1:
+                args = (_wrap_healthz(args[0]),) + args[1:]
         return orig_config_init(self, *args, **kwargs)
 
     uvicorn.Config.__init__ = _patched_config_init
