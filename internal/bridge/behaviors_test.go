@@ -120,7 +120,22 @@ func (mf *mnemosyneFixture) serve(w http.ResponseWriter, r *http.Request) {
 			{
 				"name":        "mnemosyne_validate",
 				"description": "Validate or update a memory.",
-				"inputSchema": map[string]any{"type": "object", "properties": map[string]any{"memory_id": map[string]any{"type": "string"}, "action": map[string]any{"type": "string"}}},
+				"inputSchema": map[string]any{"type": "object", "properties": map[string]any{"memory_id": map[string]any{"type": "string"}, "action": map[string]any{"type": "string"}, "new_content": map[string]any{"type": "string"}}},
+			},
+			{
+				"name":        "mnemosyne_update",
+				"description": "Update an existing memory.",
+				"inputSchema": map[string]any{"type": "object", "properties": map[string]any{"memory_id": map[string]any{"type": "string"}, "content": map[string]any{"type": "string"}}},
+			},
+			{
+				"name":        "mnemosyne_remember_canonical",
+				"description": "Store a canonical memory.",
+				"inputSchema": map[string]any{"type": "object", "properties": map[string]any{"name": map[string]any{"type": "string"}, "body": map[string]any{"type": "string"}, "source": map[string]any{"type": "string"}}},
+			},
+			{
+				"name":        "mnemosyne_batch",
+				"description": "Run batch memory operations.",
+				"inputSchema": map[string]any{"type": "object", "properties": map[string]any{"operations": map[string]any{"type": "array"}}},
 			},
 		}
 		_ = json.NewEncoder(w).Encode(map[string]any{"jsonrpc": "2.0", "id": msg.ID, "result": map[string]any{"tools": tools}})
@@ -261,23 +276,47 @@ func TestB1SharedRememberLengthEnforcementAndEnrichment(t *testing.T) {
 	mf := newMnemosyneFixture(t)
 	_, s := startMnemosyneBridge(t, mf)
 
-	// 1) Over 500 effective characters -> rejected with clear error and no backend write.
-	longText := strings.Repeat("あ", 495) // + "Surface meta: " (14 chars) = 509 > 500
+	// 1) Over 1000 effective characters -> rejected with clear error and no backend write.
+	longText := strings.Repeat("あ", 995) // + "Surface meta: " (14 chars) = 1009 > 1000
 	rej := callToolJSON(t, s.URL, "mnemosyne_shared_remember", map[string]any{
 		"content": longText,
 		"kind":    "meta",
 	})
-	if rej["status"] != "rejected_too_long" || rej["truncated"] != true || rej["recall_cap"] != float64(500) {
+	if rej["status"] != "rejected_too_long" || rej["truncated"] != true || rej["max_write_chars"] != float64(1000) {
 		t.Fatalf("expected rejected_too_long response, got: %#v", rej)
 	}
-	if !strings.Contains(rej["error"].(string), "500-character") {
-		t.Fatalf("expected error message explaining 500-character limit: %#v", rej)
+	if !strings.Contains(rej["error"].(string), "1000-character") {
+		t.Fatalf("expected error message explaining 1000-character limit: %#v", rej)
 	}
 	mf.mu.Lock()
 	if len(mf.sharedStored) != 0 {
 		t.Fatalf("expected 0 backend writes on over-length shared_remember, got %d", len(mf.sharedStored))
 	}
 	mf.mu.Unlock()
+
+	// 2) Over 2000 characters on remember / update / validate / canonical / batch -> rejected without backend call.
+	overWrite := strings.Repeat("あ", 2001)
+	for _, tc := range []struct {
+		tool string
+		args map[string]any
+	}{
+		{"mnemosyne_remember", map[string]any{"content": overWrite}},
+		{"mnemosyne_update", map[string]any{"memory_id": "m1", "content": overWrite}},
+		{"mnemosyne_validate", map[string]any{"memory_id": "m1", "action": "update", "new_content": overWrite}},
+		{"mnemosyne_remember_canonical", map[string]any{"name": "k", "body": overWrite}},
+		{"mnemosyne_batch", map[string]any{"operations": []any{map[string]any{"op": "remember", "content": overWrite}}}},
+	} {
+		out := callToolJSON(t, s.URL, tc.tool, tc.args)
+		if out["status"] != "rejected_too_long" || out["max_write_chars"] != float64(2000) {
+			t.Fatalf("%s: expected rejected_too_long, got %#v", tc.tool, out)
+		}
+		mf.mu.Lock()
+		_, called := mf.lastArgs[tc.tool]
+		mf.mu.Unlock()
+		if called {
+			t.Fatalf("%s: backend was called despite exceeding write limit", tc.tool)
+		}
+	}
 
 	// 2) Within 500 effective characters -> stored with full length & stored_content returned,
 	//    plus array metadata normalized (B4) and written_by populated (B5).
@@ -310,12 +349,11 @@ func TestB1SharedRememberLengthEnforcementAndEnrichment(t *testing.T) {
 
 func TestB3RecallFullAndB1TruncationAnnotations(t *testing.T) {
 	mf := newMnemosyneFixture(t)
-	full700 := strings.Repeat("X", 700)
-	truncated500 := full700[:500]
+	full7141 := strings.Repeat("X", 7141)
 	mf.recallByQ["long doc"] = []map[string]any{
 		{
 			"id":            "mem_long",
-			"content":       truncated500,
+			"content":       full7141,
 			"score":         0.42,
 			"dense_score":   0.60,
 			"fts_score":     0.40,
@@ -325,30 +363,32 @@ func TestB3RecallFullAndB1TruncationAnnotations(t *testing.T) {
 	}
 	mf.getByID["mem_long"] = map[string]any{
 		"id":       "mem_long",
-		"content":  full700,
+		"content":  full7141,
 		"metadata": `{"written_by":"agy"}`,
 	}
 
 	_, s := startMnemosyneBridge(t, mf)
 
-	// 1) Normal mnemosyne_recall marks truncated=true and full_retrieval_tool="mnemosyne_get"
-	rec := callToolJSON(t, s.URL, "mnemosyne_recall", map[string]any{"query": "long doc"})
-	if rec["any_truncated"] != true || rec["recall_content_cap"] != float64(500) {
-		t.Fatalf("expected any_truncated=true on recall, got: %#v", rec)
-	}
-	hit0 := rec["results"].([]any)[0].(map[string]any)
-	if hit0["truncated"] != true || hit0["content_length"] != float64(500) || hit0["full_retrieval_tool"] != "mnemosyne_get" {
-		t.Fatalf("unexpected hit truncation metadata: %#v", hit0)
+	// 1) Normal mnemosyne_recall and mnemosyne_shared_recall return full 7141-char content untruncated.
+	for _, tool := range []string{"mnemosyne_recall", "mnemosyne_shared_recall"} {
+		rec := callToolJSON(t, s.URL, tool, map[string]any{"query": "long doc"})
+		if rec["any_truncated"] != false || rec["recall_content_cap"] != float64(DefaultRecallCap) {
+			t.Fatalf("%s: expected any_truncated=false, got: %#v", tool, rec)
+		}
+		hit0 := rec["results"].([]any)[0].(map[string]any)
+		if hit0["truncated"] != false || hit0["content_length"] != float64(7141) || hit0["content"] != full7141 {
+			t.Fatalf("%s: unexpected hit truncation metadata: len=%v truncated=%v", tool, hit0["content_length"], hit0["truncated"])
+		}
 	}
 
-	// 2) mnemosyne_recall_full automatically fetches the full 700-char content via mnemosyne_get
+	// 2) mnemosyne_recall_full also returns full content via mnemosyne_get.
 	fullRec := callToolJSON(t, s.URL, "mnemosyne_recall_full", map[string]any{"query": "long doc"})
 	if fullRec["full_fetch"] != true || fullRec["any_truncated"] != false {
 		t.Fatalf("expected full_fetch=true and any_truncated=false, got: %#v", fullRec)
 	}
 	fullHit := fullRec["results"].([]any)[0].(map[string]any)
-	if fullHit["content"] != full700 || fullHit["content_length"] != float64(700) || fullHit["truncated"] != false || fullHit["full_content_fetched"] != true {
-		t.Fatalf("expected full 700-char content from mnemosyne_recall_full, got: %#v", fullHit)
+	if fullHit["content"] != full7141 || fullHit["content_length"] != float64(7141) || fullHit["truncated"] != false || fullHit["full_content_fetched"] != true {
+		t.Fatalf("expected full 7141-char content from mnemosyne_recall_full, got: %#v", fullHit)
 	}
 }
 

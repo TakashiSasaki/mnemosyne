@@ -11,10 +11,10 @@ client (Antigravity / ChatGPT tunnel / Caddy HTTPS / Hermes)
 ## Features
 
 1. **Zero Upstream Monkey-Patching**: Replaces `/data/mnemosyne-mcp` Python monkey-patches (`Server.version`, `uvicorn server_header=False`, `/healthz`) in a single static Go binary while running `python -m mnemosyne.cli mcp` unmodified on `127.0.0.1:8797`.
-2. **Truncation Visibility & Shared Surface Guardrails (`B1`, `B2/D2`)**:
-   - Enriches `mnemosyne_remember`, `mnemosyne_shared_remember`, `mnemosyne_recall`, `mnemosyne_shared_recall`, and `mnemosyne_validate` responses with `input_length`, `stored_length`, `content_length`, `recall_cap` (500), and `truncated` flags.
-   - Returns full `stored_content` on `mnemosyne_shared_remember` so callers can immediately verify length and tail.
-   - Rejects over-length `mnemosyne_shared_remember` writes (`> 500` effective characters including the `Surface <kind>: ` prefix) with an explicit error and `max_body_length` guidance to split into compact notes or use `mnemosyne_remember` (`bank="default"`).
+2. **Untruncated Recall & Write-Length Guardrails (`B1`, `B2/D2`)**:
+   - Upstream runs with `MNEMOSYNE_RECALL_CONTENT_CAP=100000` so `mnemosyne_recall` and `mnemosyne_shared_recall` return full untruncated memories (matching `--recall-cap=100000`).
+   - Enriches `mnemosyne_remember`, `mnemosyne_shared_remember`, `mnemosyne_recall`, `mnemosyne_shared_recall`, and `mnemosyne_validate` responses with `input_length`, `stored_length`, `content_length`, `recall_cap`, and `truncated` flags.
+   - Returns full `stored_content` on `mnemosyne_shared_remember` and enforces write-size caps (`--max-write-chars=2000` on `remember`/`update`/`remember_canonical`/`validate(update)`/`batch`, `--max-shared-write-chars=1000` effective chars on `shared_remember`), rejecting over-length writes with split guidance.
 3. **Composite Full-Text Recall (`B3`, `mnemosyne_recall_full`)**:
    - Adds `mnemosyne_recall_full`, which runs hybrid `mnemosyne_recall` and automatically fetches full, untruncated `content` (and `metadata`) via `mnemosyne_get` for each hit in a single call.
 4. **Metadata & Attribution Normalization (`B4`, `B5`)**:

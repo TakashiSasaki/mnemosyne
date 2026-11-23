@@ -9,6 +9,7 @@ Environment=HERMES_HOME=/home/ubuntu/.hermes
 Environment=MNEMOSYNE_HOME=/home/ubuntu/.hermes/mnemosyne
 Environment=MNEMOSYNE_DB_PATH=/home/ubuntu/.hermes/mnemosyne/data/mnemosyne.db
 Environment=MNEMOSYNE_LEXICAL_GATE_MIN=0.15
+Environment=MNEMOSYNE_RECALL_CONTENT_CAP=100000
 EnvironmentFile=/home/ubuntu/.hermes/.env
 ExecStart=/usr/bin/env -u MNEMOSYNE_EMBEDDING_API_KEY /data/mnemosyne-mcp-bridge/main/scripts/run-upstream.sh --transport streamable-http --host 127.0.0.1 --port 8797
 Restart=always

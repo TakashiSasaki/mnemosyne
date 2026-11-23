@@ -62,6 +62,9 @@ func run() error {
 	serverTitle := flag.String("server-title", "Mnemosyne Memory Bridge", "human-readable MCP server display title")
 	serverWebsite := flag.String("server-website-url", "", "public website advertised in MCP server metadata")
 	defaultAuthor := flag.String("default-author", "", "optional fallback author attribution for memory writes")
+	recallCap := flag.Int("recall-cap", bridge.DefaultRecallCap, "upstream recall content cap in characters (should match MNEMOSYNE_RECALL_CONTENT_CAP)")
+	maxWriteChars := flag.Int("max-write-chars", bridge.DefaultMaxWriteChars, "maximum characters accepted for new/updated memories (<0 disables)")
+	maxSharedWriteChars := flag.Int("max-shared-write-chars", bridge.DefaultMaxSharedWriteChars, "maximum effective characters accepted for shared surface memories (<0 disables)")
 	showVersion := flag.Bool("version", false, "print version and Git build identity")
 	flag.Parse()
 	if *showVersion {
@@ -78,16 +81,19 @@ func run() error {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 	b, err := bridge.New(ctx, bridge.Config{
-		BackendURL:        *backend,
-		BackendProtocol:   *protocol,
-		Version:           buildVersion(),
-		RequestTimeout:    *timeout,
-		KeepAliveInterval: *keepalive,
-		ProbeTimeout:      *probeTimeout,
-		ServerName:        *serverName,
-		ServerTitle:       *serverTitle,
-		ServerWebsiteURL:  *serverWebsite,
-		DefaultAuthor:     *defaultAuthor,
+		BackendURL:          *backend,
+		BackendProtocol:     *protocol,
+		Version:             buildVersion(),
+		RequestTimeout:      *timeout,
+		KeepAliveInterval:   *keepalive,
+		ProbeTimeout:        *probeTimeout,
+		ServerName:          *serverName,
+		ServerTitle:         *serverTitle,
+		ServerWebsiteURL:    *serverWebsite,
+		DefaultAuthor:       *defaultAuthor,
+		RecallCap:           *recallCap,
+		MaxWriteChars:       *maxWriteChars,
+		MaxSharedWriteChars: *maxSharedWriteChars,
 	})
 	if err != nil {
 		return err

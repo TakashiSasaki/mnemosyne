@@ -16,11 +16,19 @@ import (
 )
 
 const (
-	recallContentCap           = 500
+	DefaultRecallCap           = 100000
+	DefaultMaxWriteChars       = 2000
+	DefaultMaxSharedWriteChars = 1000
 	rememberPreviewCap         = 100
 	sharedRememberPreviewCap   = 120
 	validatePreviousPreviewCap = 200
 )
+
+type behaviorLimits struct {
+	RecallCap           int
+	MaxWriteChars       int
+	MaxSharedWriteChars int
+}
 
 var (
 	writtenByRe = regexp.MustCompile(`(?i)\[written_by:\s*([a-z0-9_-]+)`)
@@ -80,23 +88,40 @@ func normalizeAgentName(raw string) string {
 }
 
 // adjustToolDefinition updates upstream tool descriptions and schemas to document
-// caps, truncation behavior, and accept array/object metadata cleanly.
-func adjustToolDefinition(tool *mcp.Tool) {
+// caps, full-text recall behavior, and accept array/object metadata cleanly.
+func adjustToolDefinition(tool *mcp.Tool, lim behaviorLimits) {
 	switch tool.Name {
 	case "mnemosyne_shared_remember":
-		tool.Description = strings.TrimSpace(tool.Description) +
-			" IMPORTANT: mnemosyne_shared_recall truncates returned content at 500 characters (Unicode code points) and mnemosyne_get does not read the shared surface DB. Keep each shared memory compact (<= 500 effective characters including the 'Surface <kind>: ' prefix, i.e. <= 480 body characters); over-length content is rejected with guidance to split into multiple compact notes or use mnemosyne_remember (bank='default')."
+		if lim.MaxSharedWriteChars > 0 {
+			tool.Description = strings.TrimSpace(tool.Description) +
+				fmt.Sprintf(" Note: New shared memories are limited to <= %d effective characters (including the 'Surface <kind>: ' prefix); over-length writes are rejected with guidance to split into compact notes or use mnemosyne_remember (bank='default'). Reads via mnemosyne_shared_recall return full untruncated content (up to %d characters).", lim.MaxSharedWriteChars, lim.RecallCap)
+		}
 		relaxMetadataSchema(&tool.InputSchema)
 	case "mnemosyne_shared_recall":
 		tool.Description = strings.TrimSpace(tool.Description) +
-			" Note: Each result's content is capped at 500 characters (indicated by content_length and truncated fields). Multi-word queries use hybrid re-ranking and automatic token fallback when the upstream lexical gate returns 0 hits."
+			fmt.Sprintf(" Note: Returns full untruncated content up to %d characters (indicated by content_length and truncated fields). Multi-word queries use hybrid re-ranking and automatic token fallback when the upstream lexical gate returns 0 hits.", lim.RecallCap)
 	case "mnemosyne_recall":
 		tool.Description = strings.TrimSpace(tool.Description) +
-			" Note: Each result's content is capped at 500 characters (indicated by content_length and truncated fields). Always call mnemosyne_get with the memory id (or use mnemosyne_recall_full) to retrieve full untruncated content."
+			fmt.Sprintf(" Note: Returns full untruncated content up to %d characters (indicated by content_length and truncated fields). If truncated=true, call mnemosyne_get or mnemosyne_recall_full.", lim.RecallCap)
 	case "mnemosyne_remember":
-		tool.Description = strings.TrimSpace(tool.Description) +
-			" Note: Full content is stored without truncation; content_preview in the response shows only the first 100 characters (input_length, stored_length, and truncated=false are also returned)."
+		if lim.MaxWriteChars > 0 {
+			tool.Description = strings.TrimSpace(tool.Description) +
+				fmt.Sprintf(" Note: New memories are capped at <= %d characters (split larger documents into atomic entries). content_preview in the response shows only the first 100 characters (input_length, stored_length, and truncated=false are also returned).", lim.MaxWriteChars)
+		} else {
+			tool.Description = strings.TrimSpace(tool.Description) +
+				" Note: content_preview in the response shows only the first 100 characters (input_length, stored_length, and truncated=false are also returned)."
+		}
 		relaxMetadataSchema(&tool.InputSchema)
+	case "mnemosyne_update":
+		if lim.MaxWriteChars > 0 {
+			tool.Description = strings.TrimSpace(tool.Description) +
+				fmt.Sprintf(" Note: Updated content is capped at <= %d characters.", lim.MaxWriteChars)
+		}
+	case "mnemosyne_remember_canonical":
+		if lim.MaxWriteChars > 0 {
+			tool.Description = strings.TrimSpace(tool.Description) +
+				fmt.Sprintf(" Note: Canonical body is capped at <= %d characters.", lim.MaxWriteChars)
+		}
 	case "mnemosyne_stats":
 		tool.Description = strings.TrimSpace(tool.Description) +
 			" Note: In beam mode, active memories live in stats.beam.working_memory.total + stats.beam.episodic_memory.total (also reported as stats.active_beam_total_memories); stats.total_memories counts only the legacy memories table."
@@ -207,8 +232,29 @@ func normalizeMetadataValue(val any) (map[string]any, bool) {
 	}
 }
 
-// preprocessToolCall normalizes arguments (B4, B5) and enforces the 500-char effective cap on shared_remember (B1/D2).
-func preprocessToolCall(toolName string, rawArgs json.RawMessage, callerAgent string) (json.RawMessage, preprocessState, *mcp.CallToolResult) {
+func rejectTooLongResult(toolName string, inputLen, effectiveLen, maxLen, maxBodyLen int, guidance string) *mcp.CallToolResult {
+	errPayload := map[string]any{
+		"error":           guidance,
+		"status":          "rejected_too_long",
+		"tool":            toolName,
+		"input_length":    inputLen,
+		"max_write_chars": maxLen,
+		"truncated":       true,
+	}
+	if effectiveLen > 0 {
+		errPayload["effective_length"] = effectiveLen
+	}
+	if maxBodyLen > 0 {
+		errPayload["max_body_length"] = maxBodyLen
+	}
+	encoded, _ := json.Marshal(errPayload)
+	return &mcp.CallToolResult{
+		Content: []mcp.Content{&mcp.TextContent{Text: string(encoded)}},
+	}
+}
+
+// preprocessToolCall normalizes arguments (B4, B5) and enforces write length limits.
+func preprocessToolCall(toolName string, rawArgs json.RawMessage, callerAgent string, lim behaviorLimits) (json.RawMessage, preprocessState, *mcp.CallToolResult) {
 	var state preprocessState
 	if len(bytes.TrimSpace(rawArgs)) == 0 {
 		return rawArgs, state, nil
@@ -236,6 +282,13 @@ func preprocessToolCall(toolName string, rawArgs json.RawMessage, callerAgent st
 
 	switch toolName {
 	case "mnemosyne_remember":
+		if lim.MaxWriteChars > 0 && state.inputLength > lim.MaxWriteChars {
+			return rawArgs, state, rejectTooLongResult(
+				toolName, state.inputLength, 0, lim.MaxWriteChars, lim.MaxWriteChars,
+				fmt.Sprintf("content exceeds the %d-character write limit (input_length=%d). Please split this memory into atomic notes of <= %d characters each.",
+					lim.MaxWriteChars, state.inputLength, lim.MaxWriteChars),
+			)
+		}
 		metaObj, norm := normalizeMetadataValue(args["metadata"])
 		if norm {
 			state.metadataNormalized = true
@@ -285,27 +338,52 @@ func preprocessToolCall(toolName string, rawArgs json.RawMessage, callerAgent st
 		if prefixOverhead < 0 {
 			prefixOverhead = 0
 		}
-		maxBodyLen := recallContentCap - prefixOverhead
-		if trimmed != "" && state.effectiveLength > recallContentCap {
-			errPayload := map[string]any{
-				"error": fmt.Sprintf(
-					"content exceeds the %d-character shared_recall retrieval cap (input_length=%d, effective_length=%d including 'Surface %s: ' prefix, max_body_length=%d). Because mnemosyne_shared_recall truncates at %d characters and mnemosyne_get does not read the shared surface DB, please split this note into multiple compact shared memories of <= %d effective characters each (or store long documents in mnemosyne_remember on bank='default', which supports full retrieval via mnemosyne_get and mnemosyne_recall_full).",
-					recallContentCap, state.inputLength, state.effectiveLength, strings.ToLower(strings.TrimSpace(kind)), maxBodyLen, recallContentCap, recallContentCap,
-				),
-				"status":           "rejected_too_long",
-				"input_length":     state.inputLength,
-				"effective_length": state.effectiveLength,
-				"recall_cap":       recallContentCap,
-				"max_body_length":  maxBodyLen,
-				"truncated":        true,
+		if lim.MaxSharedWriteChars > 0 && trimmed != "" && state.effectiveLength > lim.MaxSharedWriteChars {
+			maxBodyLen := lim.MaxSharedWriteChars - prefixOverhead
+			if maxBodyLen < 0 {
+				maxBodyLen = 0
 			}
-			encoded, _ := json.Marshal(errPayload)
-			return rawArgs, state, &mcp.CallToolResult{
-				Content: []mcp.Content{&mcp.TextContent{Text: string(encoded)}},
-			}
+			return rawArgs, state, rejectTooLongResult(
+				toolName, state.inputLength, state.effectiveLength, lim.MaxSharedWriteChars, maxBodyLen,
+				fmt.Sprintf("content exceeds the %d-character shared_remember write limit (input_length=%d, effective_length=%d including 'Surface %s: ' prefix, max_body_length=%d). Please split this note into compact shared memories of <= %d effective characters each.",
+					lim.MaxSharedWriteChars, state.inputLength, state.effectiveLength, strings.ToLower(strings.TrimSpace(kind)), maxBodyLen, lim.MaxSharedWriteChars),
+			)
+		}
+
+	case "mnemosyne_update":
+		if lim.MaxWriteChars > 0 && state.inputLength > lim.MaxWriteChars {
+			return rawArgs, state, rejectTooLongResult(
+				toolName, state.inputLength, 0, lim.MaxWriteChars, lim.MaxWriteChars,
+				fmt.Sprintf("updated content exceeds the %d-character write limit (input_length=%d). Please split or summarize to <= %d characters.",
+					lim.MaxWriteChars, state.inputLength, lim.MaxWriteChars),
+			)
+		}
+
+	case "mnemosyne_validate":
+		action, _ := args["action"].(string)
+		newContent, _ := args["new_content"].(string)
+		newLen := utf8.RuneCountInString(newContent)
+		if action == "update" && lim.MaxWriteChars > 0 && newLen > lim.MaxWriteChars {
+			return rawArgs, state, rejectTooLongResult(
+				toolName, newLen, 0, lim.MaxWriteChars, lim.MaxWriteChars,
+				fmt.Sprintf("new_content exceeds the %d-character write limit (input_length=%d). Please split or summarize to <= %d characters.",
+					lim.MaxWriteChars, newLen, lim.MaxWriteChars),
+			)
 		}
 
 	case "mnemosyne_remember_canonical":
+		body, _ := args["body"].(string)
+		bodyLen := utf8.RuneCountInString(body)
+		if lim.MaxWriteChars > 0 && bodyLen > lim.MaxWriteChars {
+			return rawArgs, state, rejectTooLongResult(
+				toolName, bodyLen, 0, lim.MaxWriteChars, lim.MaxWriteChars,
+				fmt.Sprintf("canonical body exceeds the %d-character write limit (input_length=%d). Please keep canonical entries <= %d characters.",
+					lim.MaxWriteChars, bodyLen, lim.MaxWriteChars),
+			)
+		}
+		if m := writtenByRe.FindStringSubmatch(body); len(m) > 1 {
+			state.attributedTo = normalizeAgentName(m[1])
+		}
 		src, _ := args["source"].(string)
 		author := state.attributedTo
 		if author == "" {
@@ -319,10 +397,20 @@ func preprocessToolCall(toolName string, rawArgs json.RawMessage, callerAgent st
 
 	case "mnemosyne_batch":
 		if ops, ok := args["operations"].([]any); ok {
-			for _, rawOp := range ops {
+			for i, rawOp := range ops {
 				opMap, ok := rawOp.(map[string]any)
 				if !ok {
 					continue
+				}
+				if opContent, ok := opMap["content"].(string); ok && lim.MaxWriteChars > 0 {
+					opLen := utf8.RuneCountInString(opContent)
+					if opLen > lim.MaxWriteChars {
+						return rawArgs, state, rejectTooLongResult(
+							toolName, opLen, 0, lim.MaxWriteChars, lim.MaxWriteChars,
+							fmt.Sprintf("operations[%d].content exceeds the %d-character write limit (input_length=%d). Please split into entries of <= %d characters.",
+								i, lim.MaxWriteChars, opLen, lim.MaxWriteChars),
+						)
+					}
 				}
 				if _, hasMeta := opMap["metadata"]; hasMeta {
 					metaObj, norm := normalizeMetadataValue(opMap["metadata"])
@@ -441,6 +529,10 @@ func postprocessToolCall(ctx context.Context, b *Bridge, toolName string, rawArg
 		return
 	}
 
+	lim := behaviorLimits{RecallCap: DefaultRecallCap, MaxWriteChars: DefaultMaxWriteChars, MaxSharedWriteChars: DefaultMaxSharedWriteChars}
+	if b != nil {
+		lim = b.limits()
+	}
 	modified := false
 	switch toolName {
 	case "mnemosyne_remember":
@@ -451,6 +543,9 @@ func postprocessToolCall(ctx context.Context, b *Bridge, toolName string, rawArg
 			payload["preview_length"] = utf8.RuneCountInString(preview)
 			payload["truncated"] = false
 			payload["preview_truncated"] = state.effectiveLength > rememberPreviewCap
+			if lim.MaxWriteChars > 0 {
+				payload["max_write_chars"] = lim.MaxWriteChars
+			}
 			payload["content_has_written_by_footer"] = state.hasWrittenByFooter
 			if state.attributedTo != "" {
 				payload["attributed_to"] = state.attributedTo
@@ -467,8 +562,11 @@ func postprocessToolCall(ctx context.Context, b *Bridge, toolName string, rawArg
 			payload["input_length"] = state.inputLength
 			payload["stored_length"] = state.effectiveLength
 			payload["preview_length"] = utf8.RuneCountInString(preview)
-			payload["recall_cap"] = recallContentCap
-			payload["truncated"] = state.effectiveLength > recallContentCap
+			payload["recall_cap"] = lim.RecallCap
+			if lim.MaxSharedWriteChars > 0 {
+				payload["max_write_chars"] = lim.MaxSharedWriteChars
+			}
+			payload["truncated"] = state.effectiveLength > lim.RecallCap
 			payload["preview_truncated"] = state.effectiveLength > sharedRememberPreviewCap
 			payload["stored_content"] = state.effectiveContent
 			payload["content_has_written_by_footer"] = state.hasWrittenByFooter
@@ -548,6 +646,10 @@ func enrichAndRerankRecallPayload(ctx context.Context, b *Bridge, toolName strin
 	queryHasCJK := containsCJK(state.query)
 	queryTokens := extractContentTokens(state.query)
 
+	recallCap := DefaultRecallCap
+	if b != nil {
+		recallCap = b.limits().RecallCap
+	}
 	anyTruncated := false
 	canRerank := len(results) > 1
 	for _, rawItem := range results {
@@ -557,12 +659,12 @@ func enrichAndRerankRecallPayload(ctx context.Context, b *Bridge, toolName strin
 		}
 		content, _ := item["content"].(string)
 		cLen := utf8.RuneCountInString(content)
-		truncated := cLen >= recallContentCap
+		truncated := cLen >= recallCap
 		if truncated {
 			anyTruncated = true
 		}
 		item["content_length"] = cLen
-		item["recall_cap"] = recallContentCap
+		item["recall_cap"] = recallCap
 		item["truncated"] = truncated
 		if toolName == "mnemosyne_recall" && truncated {
 			item["full_retrieval_tool"] = "mnemosyne_get"
@@ -640,7 +742,7 @@ func enrichAndRerankRecallPayload(ctx context.Context, b *Bridge, toolName strin
 		payload["top_k"] = state.requestedLimit
 	}
 
-	payload["recall_content_cap"] = recallContentCap
+	payload["recall_content_cap"] = recallCap
 	payload["any_truncated"] = anyTruncated
 }
 

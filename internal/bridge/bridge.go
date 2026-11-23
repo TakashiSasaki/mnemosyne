@@ -29,32 +29,50 @@ func callReference(ctx context.Context) string {
 
 // Config describes one backend and one shared application session.
 type Config struct {
-	BackendURL        string
-	BackendProtocol   string
-	Version           string
-	ServerName        string
-	ServerTitle       string
-	ServerWebsiteURL  string
-	ServerIcons       []mcp.Icon
-	RequestTimeout    time.Duration
-	HTTPClient        *http.Client
-	Logger            *slog.Logger
-	KeepAliveInterval time.Duration
-	ProbeTimeout      time.Duration
-	DefaultAuthor     string
+	BackendURL          string
+	BackendProtocol     string
+	Version             string
+	ServerName          string
+	ServerTitle         string
+	ServerWebsiteURL    string
+	ServerIcons         []mcp.Icon
+	RequestTimeout      time.Duration
+	HTTPClient          *http.Client
+	Logger              *slog.Logger
+	KeepAliveInterval   time.Duration
+	ProbeTimeout        time.Duration
+	DefaultAuthor       string
+	RecallCap           int
+	MaxWriteChars       int
+	MaxSharedWriteChars int
 }
 
 // Bridge owns a backend session and a snapshot of its tools and prompts.
 type Bridge struct {
-	backend            *managedBackend
-	server             *mcp.Server
-	logger             *slog.Logger
-	timeout            time.Duration
-	version            string
-	defaultAuthor      string
-	catalogFingerprint string
-	tools              int
-	prompts            int
+	backend             *managedBackend
+	server              *mcp.Server
+	logger              *slog.Logger
+	timeout             time.Duration
+	version             string
+	defaultAuthor       string
+	recallCap           int
+	maxWriteChars       int
+	maxSharedWriteChars int
+	catalogFingerprint  string
+	tools               int
+	prompts             int
+}
+
+func (b *Bridge) limits() behaviorLimits {
+	rc := b.recallCap
+	if rc <= 0 {
+		rc = DefaultRecallCap
+	}
+	return behaviorLimits{
+		RecallCap:           rc,
+		MaxWriteChars:       b.maxWriteChars,
+		MaxSharedWriteChars: b.maxSharedWriteChars,
+	}
 }
 
 // New connects, initializes the legacy backend, and imports its catalog.
@@ -109,11 +127,23 @@ func New(ctx context.Context, cfg Config) (_ *Bridge, err error) {
 	if err != nil {
 		return nil, fmt.Errorf("initialize backend: %w", err)
 	}
+	if cfg.RecallCap <= 0 {
+		cfg.RecallCap = DefaultRecallCap
+	}
+	if cfg.MaxWriteChars == 0 {
+		cfg.MaxWriteChars = DefaultMaxWriteChars
+	}
+	if cfg.MaxSharedWriteChars == 0 {
+		cfg.MaxSharedWriteChars = DefaultMaxSharedWriteChars
+	}
 	b := &Bridge{
-		timeout:       cfg.RequestTimeout,
-		logger:        cfg.Logger,
-		version:       cfg.Version,
-		defaultAuthor: strings.TrimSpace(cfg.DefaultAuthor),
+		timeout:             cfg.RequestTimeout,
+		logger:              cfg.Logger,
+		version:             cfg.Version,
+		defaultAuthor:       strings.TrimSpace(cfg.DefaultAuthor),
+		recallCap:           cfg.RecallCap,
+		maxWriteChars:       cfg.MaxWriteChars,
+		maxSharedWriteChars: cfg.MaxSharedWriteChars,
 	}
 	defer func() {
 		// SDK registration rejects malformed schemas with a panic. Surface that as
@@ -171,7 +201,7 @@ func New(ctx context.Context, cfg Config) (_ *Bridge, err error) {
 			if tool.Name == "mnemosyne_recall" {
 				recallSchema = fields["inputSchema"]
 			}
-			adjustToolDefinition(&tool)
+			adjustToolDefinition(&tool, b.limits())
 			b.server.AddTool(&tool, b.callTool)
 			b.tools++
 		}
@@ -258,7 +288,7 @@ func (b *Bridge) callTool(ctx context.Context, req *mcp.CallToolRequest) (*mcp.C
 	ctx = context.WithValue(ctx, callRefKey{}, ref)
 
 	callerAgent := clientAgentFromMeta(req.Params.Meta, b.defaultAuthor)
-	processedArgs, preState, shortCircuitResult := preprocessToolCall(req.Params.Name, req.Params.Arguments, callerAgent)
+	processedArgs, preState, shortCircuitResult := preprocessToolCall(req.Params.Name, req.Params.Arguments, callerAgent, b.limits())
 	if shortCircuitResult != nil {
 		outcome = "rejected_precheck"
 		return shortCircuitResult, nil
