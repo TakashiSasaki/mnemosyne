@@ -341,6 +341,16 @@ func preprocessToolCall(toolName string, rawArgs json.RawMessage, callerAgent st
 		state.vecWeight = parseOptionalFloat(args["vec_weight"])
 		state.ftsWeight = parseOptionalFloat(args["fts_weight"])
 		state.importanceWeight = parseOptionalFloat(args["importance_weight"])
+		// Fetch a wider candidate pool from upstream so hybrid re-ranking can rescue
+		// high-vector/importance memories that upstream's 80%-lexical formula ranked 6..15.
+		upstreamLimit := max(state.requestedLimit*3, 15)
+		if upstreamLimit > 50 {
+			upstreamLimit = 50
+		}
+		if upstreamLimit > state.requestedLimit {
+			args["limit"] = upstreamLimit
+			changed = true
+		}
 	}
 
 	if !changed {
@@ -625,6 +635,9 @@ func enrichAndRerankRecallPayload(ctx context.Context, b *Bridge, toolName strin
 		}
 		payload["results"] = results
 		payload["count"] = len(results)
+	}
+	if _, hasTopK := payload["top_k"]; hasTopK && state.requestedLimit > 0 {
+		payload["top_k"] = state.requestedLimit
 	}
 
 	payload["recall_content_cap"] = recallContentCap
