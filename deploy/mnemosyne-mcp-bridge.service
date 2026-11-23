@@ -1,0 +1,13 @@
+[Unit]
+Description=Mnemosyne MCP Go Bridge (Streamable HTTP on 127.0.0.1:8787)
+After=network-online.target mnemosyne-mcp-upstream.service
+Wants=network-online.target mnemosyne-mcp-upstream.service
+
+[Service]
+Type=simple
+ExecStart=/data/mnemosyne-mcp-bridge/main/bin/mnemosyne-mcp-bridge --listen 127.0.0.1:8787 --backend-url http://127.0.0.1:8797/mcp --server-name mnemosyne --server-title "Mnemosyne Memory"
+Restart=always
+RestartSec=3
+
+[Install]
+WantedBy=default.target

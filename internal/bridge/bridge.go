@@ -1,0 +1,402 @@
+// Package bridge exposes an unmodified Streamable HTTP Mnemosyne backend through a Go MCP bridge
+// that normalizes tool arguments, enriches truncation/length metadata, provides composite full-text
+// recall, and re-ranks hybrid recall results without patching upstream code.
+package bridge
+
+import (
+	"context"
+	"crypto/rand"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"log/slog"
+	"net/http"
+	"net/url"
+	"strings"
+	"time"
+
+	"github.com/modelcontextprotocol/go-sdk/jsonrpc"
+	"github.com/modelcontextprotocol/go-sdk/mcp"
+)
+
+type callRefKey struct{}
+
+func callReference(ctx context.Context) string {
+	ref, _ := ctx.Value(callRefKey{}).(string)
+	return ref
+}
+
+// Config describes one backend and one shared application session.
+type Config struct {
+	BackendURL        string
+	BackendProtocol   string
+	Version           string
+	ServerName        string
+	ServerTitle       string
+	ServerWebsiteURL  string
+	ServerIcons       []mcp.Icon
+	RequestTimeout    time.Duration
+	HTTPClient        *http.Client
+	Logger            *slog.Logger
+	KeepAliveInterval time.Duration
+	ProbeTimeout      time.Duration
+	DefaultAuthor     string
+}
+
+// Bridge owns a backend session and a snapshot of its tools and prompts.
+type Bridge struct {
+	backend            *managedBackend
+	server             *mcp.Server
+	logger             *slog.Logger
+	timeout            time.Duration
+	version            string
+	defaultAuthor      string
+	catalogFingerprint string
+	tools              int
+	prompts            int
+}
+
+// New connects, initializes the legacy backend, and imports its catalog.
+// Catalog discovery is read-only. A partially retrieved catalog is never served.
+func New(ctx context.Context, cfg Config) (_ *Bridge, err error) {
+	u, err := url.Parse(cfg.BackendURL)
+	if err != nil || u.Host == "" || (u.Scheme != "http" && u.Scheme != "https") || u.User != nil || u.Fragment != "" || u.RawQuery != "" {
+		return nil, errors.New("backend must be an http(s) URL without userinfo, query, or fragment")
+	}
+	if cfg.BackendProtocol == "" {
+		cfg.BackendProtocol = "2025-06-18"
+	}
+	switch cfg.BackendProtocol {
+	case "2025-03-26", "2025-06-18", "2025-11-25":
+	default:
+		return nil, errors.New("backend protocol must be an initialization-based MCP revision")
+	}
+	if cfg.RequestTimeout <= 0 {
+		return nil, errors.New("request timeout must be positive")
+	}
+	if cfg.KeepAliveInterval == 0 {
+		cfg.KeepAliveInterval = 30 * time.Second
+	}
+	if cfg.ProbeTimeout == 0 {
+		cfg.ProbeTimeout = 5 * time.Second
+	}
+	if cfg.KeepAliveInterval < 0 || cfg.ProbeTimeout < 0 {
+		return nil, errors.New("keepalive interval and probe timeout must be positive")
+	}
+	if cfg.Logger == nil {
+		cfg.Logger = slog.Default()
+	}
+	if cfg.ServerName = strings.TrimSpace(cfg.ServerName); cfg.ServerName == "" {
+		cfg.ServerName = "mnemosyne-mcp-bridge"
+	}
+	if cfg.ServerWebsiteURL != "" {
+		website, parseErr := url.Parse(cfg.ServerWebsiteURL)
+		if parseErr != nil || website.Host == "" || (website.Scheme != "https" && website.Scheme != "http") || website.User != nil {
+			return nil, errors.New("server website must be an http(s) URL without userinfo")
+		}
+	}
+	client := cfg.HTTPClient
+	if client == nil {
+		client = &http.Client{}
+	}
+	// Do not follow a backend redirect into another trust boundary.
+	copyClient := *client
+	copyClient.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+	connectCtx, cancel := context.WithTimeout(ctx, cfg.RequestTimeout)
+	defer cancel()
+	session, err := connectLegacy(connectCtx, cfg.BackendURL, cfg.BackendProtocol, cfg.Version, &copyClient)
+	if err != nil {
+		return nil, fmt.Errorf("initialize backend: %w", err)
+	}
+	b := &Bridge{
+		timeout:       cfg.RequestTimeout,
+		logger:        cfg.Logger,
+		version:       cfg.Version,
+		defaultAuthor: strings.TrimSpace(cfg.DefaultAuthor),
+	}
+	defer func() {
+		// SDK registration rejects malformed schemas with a panic. Surface that as
+		// a startup error, rather than publishing a partially registered catalog.
+		if recovered := recover(); recovered != nil {
+			err = fmt.Errorf("invalid backend catalog: %v", recovered)
+		}
+		if err != nil {
+			_ = session.Close()
+		}
+	}()
+	catalog, err := readCatalog(connectCtx, session)
+	if err != nil {
+		return nil, fmt.Errorf("import backend catalog: %w", err)
+	}
+	b.catalogFingerprint = hex.EncodeToString(catalog.fingerprint[:])
+	info := catalog.info
+	caps := &mcp.ServerCapabilities{}
+	if info.Capabilities.Tools != nil {
+		caps.Tools = &mcp.ToolCapabilities{}
+	}
+	if info.Capabilities.Prompts != nil {
+		caps.Prompts = &mcp.PromptCapabilities{}
+	}
+	b.server = mcp.NewServer(&mcp.Implementation{
+		Name:       cfg.ServerName,
+		Title:      cfg.ServerTitle,
+		WebsiteURL: cfg.ServerWebsiteURL,
+		Icons:      cfg.ServerIcons,
+		Version:    cfg.Version,
+	}, &mcp.ServerOptions{
+		Instructions: info.Instructions,
+		Capabilities: caps,
+		Logger:       cfg.Logger,
+	})
+	var recallSchema json.RawMessage
+	if caps.Tools != nil {
+		seen := map[string]bool{}
+		for _, raw := range catalog.tools {
+			var tool mcp.Tool
+			if err := json.Unmarshal(raw, &tool); err != nil {
+				return nil, err
+			}
+			var fields map[string]json.RawMessage
+			_ = json.Unmarshal(raw, &fields)
+			// Keep schema numbers and arbitrary nested JSON exact across the SDK boundary.
+			tool.InputSchema = fields["inputSchema"]
+			if schema := fields["outputSchema"]; len(schema) != 0 && string(schema) != "null" {
+				tool.OutputSchema = schema
+			}
+			if tool.Name == "" || seen[tool.Name] {
+				return nil, errors.New("backend tools have missing or duplicate names")
+			}
+			seen[tool.Name] = true
+			if tool.Name == "mnemosyne_recall" {
+				recallSchema = fields["inputSchema"]
+			}
+			adjustToolDefinition(&tool)
+			b.server.AddTool(&tool, b.callTool)
+			b.tools++
+		}
+		if seen["mnemosyne_recall"] && !seen["mnemosyne_recall_full"] {
+			fullTool := buildRecallFullTool(recallSchema)
+			b.server.AddTool(fullTool, b.callRecallFull)
+			b.tools++
+		}
+	}
+	if caps.Prompts != nil {
+		seen := map[string]bool{}
+		for _, raw := range catalog.prompts {
+			var prompt mcp.Prompt
+			if err := json.Unmarshal(raw, &prompt); err != nil {
+				return nil, err
+			}
+			if prompt.Name == "" || seen[prompt.Name] {
+				return nil, errors.New("backend prompts have missing or duplicate names")
+			}
+			seen[prompt.Name] = true
+			b.server.AddPrompt(&prompt, b.getPrompt)
+			b.prompts++
+		}
+	}
+	b.backend = newManagedBackend(session, backendOptions{
+		url: cfg.BackendURL, protocol: cfg.BackendProtocol, version: cfg.Version,
+		timeout: cfg.RequestTimeout, probeTimeout: cfg.ProbeTimeout, interval: cfg.KeepAliveInterval,
+		http: &copyClient, logger: cfg.Logger,
+		verify: func(ctx context.Context, candidate *legacyClient) error {
+			current, err := readCatalog(ctx, candidate)
+			if err != nil {
+				return err
+			}
+			if current.fingerprint != catalog.fingerprint {
+				b.logger.Warn("backend catalog schema drift detected",
+					"expected_fingerprint", b.catalogFingerprint,
+					"current_fingerprint", hex.EncodeToString(current.fingerprint[:]))
+				return errCatalogChanged
+			}
+			return nil
+		},
+	})
+	return b, nil
+}
+
+// legacyMeta retains application metadata without claiming modern wire semantics.
+func legacyMeta(meta mcp.Meta) mcp.Meta {
+	out := mcp.Meta{}
+	for key, value := range meta {
+		if !strings.HasPrefix(key, "io.modelcontextprotocol/") && key != "progressToken" {
+			out[key] = value
+		}
+	}
+	return out
+}
+
+func clientAgentFromMeta(meta mcp.Meta, fallback string) string {
+	if raw, ok := meta["io.modelcontextprotocol/clientInfo"].(map[string]any); ok {
+		if name, _ := raw["name"].(string); name != "" {
+			if mapped := normalizeAgentName(name); mapped != "" {
+				return mapped
+			}
+		}
+	}
+	return fallback
+}
+
+func (b *Bridge) callTool(ctx context.Context, req *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+	var nonce [16]byte
+	rand.Read(nonce[:])
+	ref := hex.EncodeToString(nonce[:])
+	start := time.Now()
+	outcome := "rpc_error"
+	responseBytes := 0
+	defer func() {
+		b.logger.Info("MCP tool call completed", "tool", req.Params.Name, "call_ref", ref,
+			"duration_ms", time.Since(start).Milliseconds(), "outcome", outcome, "backend_result_bytes", responseBytes)
+	}()
+	if len(req.Params.InputResponses) != 0 || req.Params.RequestState != "" {
+		return nil, &jsonrpc.Error{Code: -32602, Message: "legacy backend does not support multi-round-trip continuations"}
+	}
+	ctx, cancel := context.WithTimeout(ctx, b.timeout)
+	defer cancel()
+	ctx = context.WithValue(ctx, callRefKey{}, ref)
+
+	callerAgent := clientAgentFromMeta(req.Params.Meta, b.defaultAuthor)
+	processedArgs, preState, shortCircuitResult := preprocessToolCall(req.Params.Name, req.Params.Arguments, callerAgent)
+	if shortCircuitResult != nil {
+		outcome = "rejected_precheck"
+		return shortCircuitResult, nil
+	}
+
+	raw, err := b.backend.call(ctx, "tools/call", req.Params.Name, &mcp.CallToolParams{
+		Name: req.Params.Name, Arguments: processedArgs, Meta: legacyMeta(req.Params.Meta),
+	})
+	responseBytes = len(raw)
+	if err != nil {
+		return b.handleBackendCallError(ctx, err, &outcome)
+	}
+	result, err := b.decodeToolResult(req.Params.Name, raw)
+	if err != nil {
+		return nil, err
+	}
+
+	postprocessToolCall(ctx, b, req.Params.Name, processedArgs, preState, result)
+
+	outcome = "ok"
+	if result.IsError {
+		outcome = "tool_error"
+	}
+	return result, nil
+}
+
+func (b *Bridge) handleBackendCallError(ctx context.Context, err error, outcome *string) (*mcp.CallToolResult, error) {
+	var rpcErr *jsonrpc.Error
+	if errors.As(err, &rpcErr) {
+		return nil, rpcErr
+	}
+	*outcome, _, _ = failureClass(err)
+	text := "Backend request failed or timed out. Its outcome may be unknown; the proxy did not retry the call."
+	switch {
+	case errors.Is(err, errBackendUnavailable):
+		*outcome = "backend_unavailable"
+		text = "Backend is unavailable. This tool call was not sent. Try again after recovery."
+	case errors.Is(err, context.DeadlineExceeded) || errors.Is(ctx.Err(), context.DeadlineExceeded):
+		*outcome = "deadline_exceeded"
+	case errors.Is(err, context.Canceled) || errors.Is(ctx.Err(), context.Canceled):
+		*outcome = "canceled"
+	}
+	return &mcp.CallToolResult{IsError: true, Content: []mcp.Content{&mcp.TextContent{
+		Text: text,
+	}}}, nil
+}
+
+func (b *Bridge) decodeToolResult(toolName string, raw json.RawMessage) (*mcp.CallToolResult, error) {
+	result := new(mcp.CallToolResult)
+	if err := json.Unmarshal(raw, result); err != nil {
+		b.logger.Warn("invalid backend tool result", "name", toolName)
+		return nil, &jsonrpc.Error{Code: -32603, Message: "invalid backend tool result"}
+	}
+	var fields map[string]json.RawMessage
+	_ = json.Unmarshal(raw, &fields)
+	if structured := fields["structuredContent"]; len(structured) != 0 {
+		result.StructuredContent = structured
+	}
+	if err := decodeNumbers(fields["_meta"], &result.Meta); err != nil {
+		return nil, err
+	}
+	result.Meta = legacyMeta(result.Meta)
+	return result, nil
+}
+
+func (b *Bridge) getPrompt(ctx context.Context, req *mcp.GetPromptRequest) (*mcp.GetPromptResult, error) {
+	if len(req.Params.InputResponses) != 0 || req.Params.RequestState != "" {
+		return nil, &jsonrpc.Error{Code: -32602, Message: "legacy backend does not support multi-round-trip continuations"}
+	}
+	ctx, cancel := context.WithTimeout(ctx, b.timeout)
+	defer cancel()
+	params := *req.Params
+	params.Meta = legacyMeta(params.Meta)
+	raw, err := b.backend.call(ctx, "prompts/get", req.Params.Name, &params)
+	if err != nil {
+		var rpcErr *jsonrpc.Error
+		if errors.As(err, &rpcErr) {
+			return nil, rpcErr
+		}
+		return nil, &jsonrpc.Error{Code: -32603, Message: "backend prompt request failed"}
+	}
+	result := new(mcp.GetPromptResult)
+	if err := json.Unmarshal(raw, result); err != nil {
+		b.logger.Warn("invalid backend prompt result", "name", req.Params.Name)
+		return nil, &jsonrpc.Error{Code: -32603, Message: "invalid backend prompt result"}
+	}
+	result.Meta = legacyMeta(result.Meta)
+	return result, nil
+}
+
+// Handler serves stateless modern MCP, plus the SDK's legacy compatibility path.
+func (b *Bridge) Handler() http.Handler {
+	mux := http.NewServeMux()
+	streamable := mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server { return b.server }, &mcp.StreamableHTTPOptions{
+		Stateless: true, JSONResponse: true, MaxRequestBodyBytes: 10 << 20,
+	})
+	mcpHandler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.Method {
+		case http.MethodHead:
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusOK)
+			return
+		case http.MethodDelete:
+			// Stateless frontend sessions never expire; accept legacy DELETE cleanup gracefully.
+			if strings.TrimSpace(r.Header.Get("Mcp-Session-Id")) == "" {
+				http.Error(w, "Bad Request: DELETE requires an Mcp-Session-Id header", http.StatusBadRequest)
+				return
+			}
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
+		streamable.ServeHTTP(w, r)
+	})
+	mux.Handle("/mcp", mcpHandler)
+	mux.Handle("/mcp/", mcpHandler)
+	healthHandler := func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set("Cache-Control", "no-store")
+		status := b.backend.snapshot()
+		statusStr := "ok"
+		if !status.Ready {
+			statusStr = "unavailable"
+			w.WriteHeader(http.StatusServiceUnavailable)
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"status":              statusStr,
+			"ready":               status.Ready,
+			"version":             b.version,
+			"tools":               b.tools,
+			"prompts":             b.prompts,
+			"catalog_fingerprint": b.catalogFingerprint,
+			"backend":             status,
+		})
+	}
+	mux.HandleFunc("GET /healthz", healthHandler)
+	// Keep the SDK's Host protection and also enforce same-origin browser access.
+	return http.NewCrossOriginProtection().Handler(mux)
+}
+
+func (b *Bridge) Close() error { return b.backend.Close() }
+func (b *Bridge) Wait() error  { <-b.backend.done; return nil }

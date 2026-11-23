@@ -1,0 +1,436 @@
+package bridge
+
+import (
+	"context"
+	"encoding/json"
+	"io"
+	"log/slog"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+	"unicode/utf8"
+)
+
+type mnemosyneFixture struct {
+	mu           sync.Mutex
+	server       *httptest.Server
+	lastArgs     map[string]map[string]any
+	recallByQ    map[string][]map[string]any
+	getByID      map[string]map[string]any
+	sharedStored []map[string]any
+}
+
+func newMnemosyneFixture(t *testing.T) *mnemosyneFixture {
+	t.Helper()
+	mf := &mnemosyneFixture{
+		lastArgs:  map[string]map[string]any{},
+		recallByQ: map[string][]map[string]any{},
+		getByID:   map[string]map[string]any{},
+	}
+	mf.server = httptest.NewServer(http.HandlerFunc(mf.serve))
+	t.Cleanup(mf.server.Close)
+	return mf
+}
+
+func (mf *mnemosyneFixture) serve(w http.ResponseWriter, r *http.Request) {
+	if r.Method == http.MethodDelete {
+		w.WriteHeader(http.StatusNoContent)
+		return
+	}
+	var msg struct {
+		ID     any            `json:"id"`
+		Method string         `json:"method"`
+		Params map[string]any `json:"params"`
+	}
+	_ = json.NewDecoder(r.Body).Decode(&msg)
+	w.Header().Set("Content-Type", "application/json")
+
+	switch msg.Method {
+	case "initialize":
+		w.Header().Set("Mcp-Session-Id", "mnemo-session-1")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"jsonrpc": "2.0",
+			"id":      msg.ID,
+			"result": map[string]any{
+				"protocolVersion": "2025-06-18",
+				"capabilities":    map[string]any{"tools": map[string]any{}},
+				"serverInfo":      map[string]any{"name": "mnemosyne", "version": "4.0.0"},
+			},
+		})
+	case "notifications/initialized":
+		w.WriteHeader(http.StatusAccepted)
+	case "ping":
+		_ = json.NewEncoder(w).Encode(map[string]any{"jsonrpc": "2.0", "id": msg.ID, "result": map[string]any{}})
+	case "tools/list":
+		metaProp := map[string]any{"type": "object", "description": "Optional metadata"}
+		tools := []map[string]any{
+			{
+				"name":        "mnemosyne_remember",
+				"description": "Store a durable memory in Mnemosyne.",
+				"inputSchema": map[string]any{
+					"type":       "object",
+					"properties": map[string]any{"content": map[string]any{"type": "string"}, "metadata": metaProp, "bank": map[string]any{"type": "string"}},
+					"required":   []string{"content"},
+				},
+			},
+			{
+				"name":        "mnemosyne_shared_remember",
+				"description": "Store compact cross-agent surface memory in a dedicated shared Mnemosyne DB.",
+				"inputSchema": map[string]any{
+					"type":       "object",
+					"properties": map[string]any{"content": map[string]any{"type": "string"}, "kind": map[string]any{"type": "string"}, "metadata": metaProp},
+					"required":   []string{"content"},
+				},
+			},
+			{
+				"name":        "mnemosyne_recall",
+				"description": "Search Mnemosyne for relevant memories.",
+				"inputSchema": map[string]any{
+					"type":       "object",
+					"properties": map[string]any{"query": map[string]any{"type": "string"}, "limit": map[string]any{"type": "integer"}, "bank": map[string]any{"type": "string"}},
+					"required":   []string{"query"},
+				},
+			},
+			{
+				"name":        "mnemosyne_shared_recall",
+				"description": "Search only the shared Mnemosyne surface DB.",
+				"inputSchema": map[string]any{
+					"type":       "object",
+					"properties": map[string]any{"query": map[string]any{"type": "string"}, "limit": map[string]any{"type": "integer"}},
+					"required":   []string{"query"},
+				},
+			},
+			{
+				"name":        "mnemosyne_get",
+				"description": "Retrieve a single memory by its primary key.",
+				"inputSchema": map[string]any{
+					"type":       "object",
+					"properties": map[string]any{"memory_id": map[string]any{"type": "string"}, "bank": map[string]any{"type": "string"}},
+					"required":   []string{"memory_id"},
+				},
+			},
+			{
+				"name":        "mnemosyne_stats",
+				"description": "Show memory statistics.",
+				"inputSchema": map[string]any{"type": "object", "properties": map[string]any{"bank": map[string]any{"type": "string"}}},
+			},
+			{
+				"name":        "mnemosyne_validate",
+				"description": "Validate or update a memory.",
+				"inputSchema": map[string]any{"type": "object", "properties": map[string]any{"memory_id": map[string]any{"type": "string"}, "action": map[string]any{"type": "string"}}},
+			},
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{"jsonrpc": "2.0", "id": msg.ID, "result": map[string]any{"tools": tools}})
+	case "tools/call":
+		name, _ := msg.Params["name"].(string)
+		args, _ := msg.Params["arguments"].(map[string]any)
+		mf.mu.Lock()
+		mf.lastArgs[name] = args
+		mf.mu.Unlock()
+
+		var payload any
+		switch name {
+		case "mnemosyne_remember":
+			content, _ := args["content"].(string)
+			runes := []rune(content)
+			preview := content
+			if len(runes) > 100 {
+				preview = string(runes[:100])
+			}
+			payload = map[string]any{
+				"status":          "stored",
+				"memory_id":       "mem_123",
+				"content_preview": preview,
+				"bank":            "default",
+			}
+		case "mnemosyne_shared_remember":
+			content, _ := args["content"].(string)
+			kind, _ := args["kind"].(string)
+			if kind == "" {
+				kind = "meta"
+			}
+			surface := computeSurfaceContent(content, kind)
+			runes := []rune(surface)
+			preview := surface
+			if len(runes) > 120 {
+				preview = string(runes[:120])
+			}
+			mf.mu.Lock()
+			mf.sharedStored = append(mf.sharedStored, args)
+			mf.mu.Unlock()
+			payload = map[string]any{
+				"status":          "stored_shared",
+				"memory_id":       "sf_123",
+				"content_preview": preview,
+				"shared_db":       "/tmp/shared.db",
+				"kind":            kind,
+			}
+		case "mnemosyne_recall", "mnemosyne_shared_recall":
+			q, _ := args["query"].(string)
+			mf.mu.Lock()
+			hits := mf.recallByQ[q]
+			mf.mu.Unlock()
+			if hits == nil {
+				hits = []map[string]any{}
+			}
+			payload = map[string]any{
+				"status":  "ok",
+				"query":   q,
+				"count":   len(hits),
+				"results": hits,
+				"bank":    "default",
+			}
+		case "mnemosyne_get":
+			id, _ := args["memory_id"].(string)
+			mf.mu.Lock()
+			mem, ok := mf.getByID[id]
+			mf.mu.Unlock()
+			if !ok {
+				payload = map[string]any{"status": "not_found", "memory_id": id}
+			} else {
+				payload = map[string]any{"status": "ok", "memory": mem}
+			}
+		case "mnemosyne_stats":
+			payload = map[string]any{
+				"provider": "mnemosyne",
+				"stats": map[string]any{
+					"total_memories": 26,
+					"mode":           "beam",
+					"beam": map[string]any{
+						"working_memory":  map[string]any{"total": 294},
+						"episodic_memory": map[string]any{"total": 7},
+					},
+				},
+			}
+		case "mnemosyne_validate":
+			payload = map[string]any{
+				"status":           "validation_attest",
+				"memory_id":        "sf_123",
+				"previous_content": strings.Repeat("あ", 200),
+			}
+		}
+		textBytes, _ := json.Marshal(payload)
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"jsonrpc": "2.0",
+			"id":      msg.ID,
+			"result": map[string]any{
+				"content": []map[string]any{{"type": "text", "text": string(textBytes)}},
+			},
+		})
+	}
+}
+
+func startMnemosyneBridge(t *testing.T, mf *mnemosyneFixture) (*Bridge, *httptest.Server) {
+	t.Helper()
+	b, err := New(context.Background(), Config{
+		BackendURL:     mf.server.URL + "/mcp",
+		Version:        "0.1.0+test",
+		RequestTimeout: 2 * time.Second,
+		Logger:         slog.New(slog.NewTextHandler(io.Discard, nil)),
+		DefaultAuthor:  "agy",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = b.Close() })
+	s := httptest.NewServer(b.Handler())
+	t.Cleanup(s.Close)
+	return b, s
+}
+
+func callToolJSON(t *testing.T, serverURL, toolName string, args map[string]any) map[string]any {
+	t.Helper()
+	_, resp, _ := rpc(t, serverURL, "tools/call", map[string]any{
+		"name":      toolName,
+		"arguments": args,
+	})
+	res := rpcResult(t, resp)
+	content := res["content"].([]any)
+	text := content[0].(map[string]any)["text"].(string)
+	var out map[string]any
+	if err := json.Unmarshal([]byte(text), &out); err != nil {
+		t.Fatalf("unmarshal tool JSON: %v (raw=%s)", err, text)
+	}
+	return out
+}
+
+func TestB1SharedRememberLengthEnforcementAndEnrichment(t *testing.T) {
+	mf := newMnemosyneFixture(t)
+	_, s := startMnemosyneBridge(t, mf)
+
+	// 1) Over 500 effective characters -> rejected with clear error and no backend write.
+	longText := strings.Repeat("あ", 495) // + "Surface meta: " (14 chars) = 509 > 500
+	rej := callToolJSON(t, s.URL, "mnemosyne_shared_remember", map[string]any{
+		"content": longText,
+		"kind":    "meta",
+	})
+	if rej["status"] != "rejected_too_long" || rej["truncated"] != true || rej["recall_cap"] != float64(500) {
+		t.Fatalf("expected rejected_too_long response, got: %#v", rej)
+	}
+	if !strings.Contains(rej["error"].(string), "500-character") {
+		t.Fatalf("expected error message explaining 500-character limit: %#v", rej)
+	}
+	mf.mu.Lock()
+	if len(mf.sharedStored) != 0 {
+		t.Fatalf("expected 0 backend writes on over-length shared_remember, got %d", len(mf.sharedStored))
+	}
+	mf.mu.Unlock()
+
+	// 2) Within 500 effective characters -> stored with full length & stored_content returned,
+	//    plus array metadata normalized (B4) and written_by populated (B5).
+	compactText := "Mnemosyne共有メモ改善検証 [written_by: codex @ 2026-11-23]"
+	okResp := callToolJSON(t, s.URL, "mnemosyne_shared_remember", map[string]any{
+		"content":  compactText,
+		"kind":     "meta",
+		"metadata": []any{"Mnemosyne", "test"},
+	})
+	if okResp["status"] != "stored_shared" || okResp["truncated"] != false {
+		t.Fatalf("unexpected stored_shared response: %#v", okResp)
+	}
+	expectedSurface := "Surface meta: " + compactText
+	if okResp["stored_content"] != expectedSurface {
+		t.Fatalf("stored_content mismatch: got %v want %v", okResp["stored_content"], expectedSurface)
+	}
+	if int(okResp["stored_length"].(float64)) != utf8.RuneCountInString(expectedSurface) {
+		t.Fatalf("stored_length mismatch: %#v", okResp)
+	}
+	if okResp["attributed_to"] != "codex" || okResp["content_has_written_by_footer"] != true || okResp["metadata_normalized"] != true {
+		t.Fatalf("attribution or metadata normalization missing: %#v", okResp)
+	}
+	mf.mu.Lock()
+	sentMeta := mf.lastArgs["mnemosyne_shared_remember"]["metadata"].(map[string]any)
+	mf.mu.Unlock()
+	if sentMeta["written_by"] != "codex" {
+		t.Fatalf("expected metadata.written_by=codex, got %#v", sentMeta)
+	}
+}
+
+func TestB3RecallFullAndB1TruncationAnnotations(t *testing.T) {
+	mf := newMnemosyneFixture(t)
+	full700 := strings.Repeat("X", 700)
+	truncated500 := full700[:500]
+	mf.recallByQ["long doc"] = []map[string]any{
+		{
+			"id":            "mem_long",
+			"content":       truncated500,
+			"score":         0.42,
+			"dense_score":   0.60,
+			"fts_score":     0.40,
+			"importance":    0.80,
+			"recency_decay": 0.90,
+		},
+	}
+	mf.getByID["mem_long"] = map[string]any{
+		"id":       "mem_long",
+		"content":  full700,
+		"metadata": `{"written_by":"agy"}`,
+	}
+
+	_, s := startMnemosyneBridge(t, mf)
+
+	// 1) Normal mnemosyne_recall marks truncated=true and full_retrieval_tool="mnemosyne_get"
+	rec := callToolJSON(t, s.URL, "mnemosyne_recall", map[string]any{"query": "long doc"})
+	if rec["any_truncated"] != true || rec["recall_content_cap"] != float64(500) {
+		t.Fatalf("expected any_truncated=true on recall, got: %#v", rec)
+	}
+	hit0 := rec["results"].([]any)[0].(map[string]any)
+	if hit0["truncated"] != true || hit0["content_length"] != float64(500) || hit0["full_retrieval_tool"] != "mnemosyne_get" {
+		t.Fatalf("unexpected hit truncation metadata: %#v", hit0)
+	}
+
+	// 2) mnemosyne_recall_full automatically fetches the full 700-char content via mnemosyne_get
+	fullRec := callToolJSON(t, s.URL, "mnemosyne_recall_full", map[string]any{"query": "long doc"})
+	if fullRec["full_fetch"] != true || fullRec["any_truncated"] != false {
+		t.Fatalf("expected full_fetch=true and any_truncated=false, got: %#v", fullRec)
+	}
+	fullHit := fullRec["results"].([]any)[0].(map[string]any)
+	if fullHit["content"] != full700 || fullHit["content_length"] != float64(700) || fullHit["truncated"] != false || fullHit["full_content_fetched"] != true {
+		t.Fatalf("expected full 700-char content from mnemosyne_recall_full, got: %#v", fullHit)
+	}
+}
+
+func TestB6ZeroResultTokenFallbackAndB9CJKHybridReranking(t *testing.T) {
+	mf := newMnemosyneFixture(t)
+	// Full 3-word query returns 0 hits from upstream (simulating strict lexical gate),
+	// while token "mnemosyne" returns 2 hits: one unrelated CJK char-scatter hit with fts=1.0,
+	// and one true semantic + token match hit with higher vec score.
+	mf.recallByQ["mnemosyne"] = []map[string]any{
+		{
+			"id":            "unrelated_cjk_scatter",
+			"content":       "# Gemma 4 第25層の拒否介入実験計画 改善と課題の検討",
+			"score":         0.489,
+			"dense_score":   0.2917,
+			"fts_score":     1.0,
+			"keyword_score": 1.0,
+			"importance":    0.94,
+			"recency_decay": 0.898,
+		},
+		{
+			"id":            "true_mnemosyne_note",
+			"content":       "Mnemosyne 共有メモの改善要望と課題一覧",
+			"score":         0.382,
+			"dense_score":   0.46,
+			"fts_score":     0.56,
+			"keyword_score": 0.56,
+			"importance":    0.90,
+			"recency_decay": 0.75,
+		},
+	}
+
+	_, s := startMnemosyneBridge(t, mf)
+
+	out := callToolJSON(t, s.URL, "mnemosyne_recall", map[string]any{
+		"query": "Mnemosyne の 改善 要望",
+		"limit": 5,
+	})
+	if out["fallback_used"] != true || out["fallback_strategy"] != "token_decomposition" {
+		t.Fatalf("expected B6 token_decomposition fallback, got: %#v", out)
+	}
+	results := out["results"].([]any)
+	if len(results) != 2 {
+		t.Fatalf("expected 2 results after fallback, got %d", len(results))
+	}
+	first := results[0].(map[string]any)
+	second := results[1].(map[string]any)
+	if first["id"] != "true_mnemosyne_note" {
+		t.Fatalf("expected true_mnemosyne_note to rank #1 after B9 hybrid CJK re-ranking, got first=%#v second=%#v", first, second)
+	}
+	if first["reranked"] != true || first["upstream_score"] != float64(0.382) {
+		t.Fatalf("expected reranked=true and preserved upstream_score, got: %#v", first)
+	}
+}
+
+func TestB8StatsActiveBeamTotalAndDeleteHeadHandlers(t *testing.T) {
+	mf := newMnemosyneFixture(t)
+	_, s := startMnemosyneBridge(t, mf)
+
+	statsResp := callToolJSON(t, s.URL, "mnemosyne_stats", map[string]any{})
+	stats := statsResp["stats"].(map[string]any)
+	if stats["legacy_total_memories"] != float64(26) || stats["active_beam_total_memories"] != float64(301) {
+		t.Fatalf("expected legacy=26 and active_beam=301, got: %#v", stats)
+	}
+
+	valResp := callToolJSON(t, s.URL, "mnemosyne_validate", map[string]any{"memory_id": "sf_123", "action": "attest"})
+	if valResp["previous_content_truncated"] != true || valResp["previous_content_length"] != float64(200) {
+		t.Fatalf("expected validate previous_content truncation metadata, got: %#v", valResp)
+	}
+
+	// Verify HEAD /mcp -> 200 and DELETE /mcp with Mcp-Session-Id -> 204
+	headReq, _ := http.NewRequest(http.MethodHead, s.URL+"/mcp", nil)
+	headRes, err := http.DefaultClient.Do(headReq)
+	if err != nil || headRes.StatusCode != http.StatusOK {
+		t.Fatalf("HEAD /mcp failed: %v %v", err, headRes)
+	}
+	_ = headRes.Body.Close()
+
+	delReq, _ := http.NewRequest(http.MethodDelete, s.URL+"/mcp", nil)
+	delReq.Header.Set("Mcp-Session-Id", "old-session-id")
+	delRes, err := http.DefaultClient.Do(delReq)
+	if err != nil || delRes.StatusCode != http.StatusNoContent {
+		t.Fatalf("DELETE /mcp with session ID failed: %v %v", err, delRes)
+	}
+	_ = delRes.Body.Close()
+}

@@ -1,0 +1,886 @@
+package bridge
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"fmt"
+	"math"
+	"regexp"
+	"sort"
+	"strings"
+	"unicode"
+	"unicode/utf8"
+
+	"github.com/modelcontextprotocol/go-sdk/mcp"
+)
+
+const (
+	recallContentCap           = 500
+	rememberPreviewCap         = 100
+	sharedRememberPreviewCap   = 120
+	validatePreviousPreviewCap = 200
+)
+
+var (
+	writtenByRe = regexp.MustCompile(`(?i)\[written_by:\s*([a-z0-9_-]+)`)
+	updatedByRe = regexp.MustCompile(`(?i)\[updated_by:\s*([a-z0-9_-]+)`)
+)
+
+// Common standalone Japanese particles / stopwords that inflate FTS5 / CJK char-scatter scores.
+var japaneseParticles = map[string]bool{
+	"の": true, "と": true, "を": true, "は": true, "が": true,
+	"に": true, "で": true, "へ": true, "や": true, "も": true,
+	"か": true, "な": true, "ね": true, "よ": true, "わ": true,
+	"から": true, "まで": true, "より": true, "について": true, "に関する": true,
+}
+
+var englishStopwords = map[string]bool{
+	"a": true, "an": true, "and": true, "are": true, "as": true, "at": true,
+	"be": true, "by": true, "for": true, "from": true, "how": true, "in": true,
+	"is": true, "it": true, "of": true, "on": true, "or": true, "that": true,
+	"the": true, "this": true, "to": true, "was": true, "what": true, "when": true,
+	"where": true, "which": true, "who": true, "why": true, "with": true,
+}
+
+type preprocessState struct {
+	inputContent       string
+	effectiveContent   string
+	inputLength        int
+	effectiveLength    int
+	attributedTo       string
+	hasWrittenByFooter bool
+	hasUpdatedByFooter bool
+	metadataNormalized bool
+	requestedLimit     int
+	vecWeight          *float64
+	ftsWeight          *float64
+	importanceWeight   *float64
+	query              string
+}
+
+func normalizeAgentName(raw string) string {
+	s := strings.ToLower(strings.TrimSpace(raw))
+	switch {
+	case s == "":
+		return ""
+	case strings.Contains(s, "antigravity") || s == "agy" || strings.HasPrefix(s, "agy-"):
+		return "agy"
+	case strings.Contains(s, "hermes"):
+		return "hermes"
+	case strings.Contains(s, "codex"):
+		return "codex"
+	case strings.Contains(s, "agent-zero") || strings.Contains(s, "agent0") || s == "a0":
+		return "agent-zero"
+	case strings.Contains(s, "chatgpt") || strings.Contains(s, "openai"):
+		return "chatgpt"
+	default:
+		return s
+	}
+}
+
+// adjustToolDefinition updates upstream tool descriptions and schemas to document
+// caps, truncation behavior, and accept array/object metadata cleanly.
+func adjustToolDefinition(tool *mcp.Tool) {
+	switch tool.Name {
+	case "mnemosyne_shared_remember":
+		tool.Description = strings.TrimSpace(tool.Description) +
+			" IMPORTANT: mnemosyne_shared_recall truncates returned content at 500 characters (Unicode code points) and mnemosyne_get does not read the shared surface DB. Keep each shared memory compact (<= 500 effective characters including the 'Surface <kind>: ' prefix, i.e. <= 480 body characters); over-length content is rejected with guidance to split into multiple compact notes or use mnemosyne_remember (bank='default')."
+		relaxMetadataSchema(&tool.InputSchema)
+	case "mnemosyne_shared_recall":
+		tool.Description = strings.TrimSpace(tool.Description) +
+			" Note: Each result's content is capped at 500 characters (indicated by content_length and truncated fields). Multi-word queries use hybrid re-ranking and automatic token fallback when the upstream lexical gate returns 0 hits."
+	case "mnemosyne_recall":
+		tool.Description = strings.TrimSpace(tool.Description) +
+			" Note: Each result's content is capped at 500 characters (indicated by content_length and truncated fields). Always call mnemosyne_get with the memory id (or use mnemosyne_recall_full) to retrieve full untruncated content."
+	case "mnemosyne_remember":
+		tool.Description = strings.TrimSpace(tool.Description) +
+			" Note: Full content is stored without truncation; content_preview in the response shows only the first 100 characters (input_length, stored_length, and truncated=false are also returned)."
+		relaxMetadataSchema(&tool.InputSchema)
+	case "mnemosyne_stats":
+		tool.Description = strings.TrimSpace(tool.Description) +
+			" Note: In beam mode, active memories live in stats.beam.working_memory.total + stats.beam.episodic_memory.total (also reported as stats.active_beam_total_memories); stats.total_memories counts only the legacy memories table."
+	}
+}
+
+func relaxMetadataSchema(rawSchema *any) {
+	raw, ok := (*rawSchema).(json.RawMessage)
+	if !ok || len(raw) == 0 {
+		return
+	}
+	var schema map[string]any
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.UseNumber()
+	if err := dec.Decode(&schema); err != nil {
+		return
+	}
+	props, ok := schema["properties"].(map[string]any)
+	if !ok {
+		return
+	}
+	metaProp, ok := props["metadata"].(map[string]any)
+	if !ok {
+		return
+	}
+	metaProp["type"] = []string{"object", "array"}
+	desc, _ := metaProp["description"].(string)
+	if !strings.Contains(desc, "Arrays are automatically normalized") {
+		metaProp["description"] = strings.TrimSpace(desc + " (JSON object preferred; arrays of tag strings are automatically normalized to {\"tags\": [...]}).")
+	}
+	if updated, err := json.Marshal(schema); err == nil {
+		*rawSchema = json.RawMessage(updated)
+	}
+}
+
+func buildRecallFullTool(recallSchema json.RawMessage) *mcp.Tool {
+	schema := recallSchema
+	if len(schema) == 0 {
+		schema = json.RawMessage(`{"type":"object","properties":{"query":{"type":"string","description":"Search query"},"limit":{"type":"integer","default":5},"bank":{"type":"string"}},"required":["query"]}`)
+	}
+	readOnly := true
+	openWorld := false
+	return &mcp.Tool{
+		Name:        "mnemosyne_recall_full",
+		Description: "Search Mnemosyne for relevant memories (hybrid vector + FTS5 + importance with bridge re-ranking and 0-hit token fallback) and automatically fetch full, untruncated content for every hit via mnemosyne_get. Eliminates the 500-character recall truncation cap in a single tool call.",
+		InputSchema: schema,
+		Annotations: &mcp.ToolAnnotations{
+			Title:         "Recall Memories (Full Text)",
+			ReadOnlyHint:  readOnly,
+			OpenWorldHint: &openWorld,
+		},
+	}
+}
+
+func computeSurfaceContent(content, kind string) string {
+	trimmed := strings.TrimSpace(content)
+	lower := strings.ToLower(trimmed)
+	prefixes := []string{
+		"surface meta:",
+		"surface preference:",
+		"surface correction:",
+		"surface identity:",
+		"surface fact:",
+	}
+	for _, p := range prefixes {
+		if strings.HasPrefix(lower, p) {
+			return trimmed
+		}
+	}
+	labelMap := map[string]string{
+		"meta":       "Surface meta",
+		"preference": "Surface preference",
+		"correction": "Surface correction",
+		"identity":   "Surface identity",
+	}
+	label, ok := labelMap[strings.ToLower(strings.TrimSpace(kind))]
+	if !ok {
+		label = "Surface meta"
+	}
+	return fmt.Sprintf("%s: %s", label, trimmed)
+}
+
+// normalizeMetadataValue converts array or non-object metadata values into a JSON object.
+func normalizeMetadataValue(val any) (map[string]any, bool) {
+	switch v := val.(type) {
+	case nil:
+		return map[string]any{}, false
+	case map[string]any:
+		return v, false
+	case []any:
+		out := map[string]any{}
+		var tags []any
+		for _, item := range v {
+			if m, ok := item.(map[string]any); ok {
+				for k, mv := range m {
+					out[k] = mv
+				}
+			} else {
+				tags = append(tags, item)
+			}
+		}
+		if len(tags) > 0 {
+			out["tags"] = tags
+		}
+		return out, true
+	default:
+		return map[string]any{"value": v}, true
+	}
+}
+
+// preprocessToolCall normalizes arguments (B4, B5) and enforces the 500-char effective cap on shared_remember (B1/D2).
+func preprocessToolCall(toolName string, rawArgs json.RawMessage, callerAgent string) (json.RawMessage, preprocessState, *mcp.CallToolResult) {
+	var state preprocessState
+	if len(bytes.TrimSpace(rawArgs)) == 0 {
+		return rawArgs, state, nil
+	}
+	var args map[string]any
+	dec := json.NewDecoder(bytes.NewReader(rawArgs))
+	dec.UseNumber()
+	if err := dec.Decode(&args); err != nil || args == nil {
+		return rawArgs, state, nil
+	}
+
+	changed := false
+	content, _ := args["content"].(string)
+	if content != "" {
+		state.inputContent = content
+		state.inputLength = utf8.RuneCountInString(content)
+		if m := writtenByRe.FindStringSubmatch(content); len(m) > 1 {
+			state.hasWrittenByFooter = true
+			state.attributedTo = normalizeAgentName(m[1])
+		}
+		if m := updatedByRe.FindStringSubmatch(content); len(m) > 1 {
+			state.hasUpdatedByFooter = true
+		}
+	}
+
+	switch toolName {
+	case "mnemosyne_remember":
+		metaObj, norm := normalizeMetadataValue(args["metadata"])
+		if norm {
+			state.metadataNormalized = true
+			changed = true
+		}
+		author := resolveAuthor(args, metaObj, state.attributedTo, callerAgent)
+		if author != "" {
+			state.attributedTo = author
+			if _, exists := metaObj["written_by"]; !exists {
+				metaObj["written_by"] = author
+				changed = true
+			}
+		}
+		if changed || args["metadata"] != nil {
+			args["metadata"] = metaObj
+		}
+		state.effectiveContent = content
+		state.effectiveLength = state.inputLength
+
+	case "mnemosyne_shared_remember":
+		metaObj, norm := normalizeMetadataValue(args["metadata"])
+		if norm {
+			state.metadataNormalized = true
+			changed = true
+		}
+		author := resolveAuthor(args, metaObj, state.attributedTo, callerAgent)
+		if author != "" {
+			state.attributedTo = author
+			if _, exists := metaObj["written_by"]; !exists {
+				metaObj["written_by"] = author
+				changed = true
+			}
+		}
+		if changed || args["metadata"] != nil {
+			args["metadata"] = metaObj
+		}
+		trimmed := strings.TrimSpace(content)
+		kind, _ := args["kind"].(string)
+		if strings.TrimSpace(kind) == "" {
+			kind = "meta"
+		}
+		surfaceContent := computeSurfaceContent(trimmed, kind)
+		state.inputLength = utf8.RuneCountInString(trimmed)
+		state.effectiveContent = surfaceContent
+		state.effectiveLength = utf8.RuneCountInString(surfaceContent)
+		prefixOverhead := state.effectiveLength - state.inputLength
+		if prefixOverhead < 0 {
+			prefixOverhead = 0
+		}
+		maxBodyLen := recallContentCap - prefixOverhead
+		if trimmed != "" && state.effectiveLength > recallContentCap {
+			errPayload := map[string]any{
+				"error": fmt.Sprintf(
+					"content exceeds the %d-character shared_recall retrieval cap (input_length=%d, effective_length=%d including 'Surface %s: ' prefix, max_body_length=%d). Because mnemosyne_shared_recall truncates at %d characters and mnemosyne_get does not read the shared surface DB, please split this note into multiple compact shared memories of <= %d effective characters each (or store long documents in mnemosyne_remember on bank='default', which supports full retrieval via mnemosyne_get and mnemosyne_recall_full).",
+					recallContentCap, state.inputLength, state.effectiveLength, strings.ToLower(strings.TrimSpace(kind)), maxBodyLen, recallContentCap, recallContentCap,
+				),
+				"status":           "rejected_too_long",
+				"input_length":     state.inputLength,
+				"effective_length": state.effectiveLength,
+				"recall_cap":       recallContentCap,
+				"max_body_length":  maxBodyLen,
+				"truncated":        true,
+			}
+			encoded, _ := json.Marshal(errPayload)
+			return rawArgs, state, &mcp.CallToolResult{
+				Content: []mcp.Content{&mcp.TextContent{Text: string(encoded)}},
+			}
+		}
+
+	case "mnemosyne_remember_canonical":
+		src, _ := args["source"].(string)
+		author := state.attributedTo
+		if author == "" {
+			author = callerAgent
+		}
+		if (src == "" || src == "user") && author != "" {
+			args["source"] = author
+			state.attributedTo = author
+			changed = true
+		}
+
+	case "mnemosyne_batch":
+		if ops, ok := args["operations"].([]any); ok {
+			for _, rawOp := range ops {
+				opMap, ok := rawOp.(map[string]any)
+				if !ok {
+					continue
+				}
+				if _, hasMeta := opMap["metadata"]; hasMeta {
+					metaObj, norm := normalizeMetadataValue(opMap["metadata"])
+					if norm {
+						opMap["metadata"] = metaObj
+						state.metadataNormalized = true
+						changed = true
+					}
+				}
+			}
+		}
+
+	case "mnemosyne_recall", "mnemosyne_shared_recall", "mnemosyne_recall_full":
+		state.query, _ = args["query"].(string)
+		state.requestedLimit = parseLimitArg(args["limit"], 5)
+		state.vecWeight = parseOptionalFloat(args["vec_weight"])
+		state.ftsWeight = parseOptionalFloat(args["fts_weight"])
+		state.importanceWeight = parseOptionalFloat(args["importance_weight"])
+	}
+
+	if !changed {
+		return rawArgs, state, nil
+	}
+	encoded, err := json.Marshal(args)
+	if err != nil {
+		return rawArgs, state, nil
+	}
+	return encoded, state, nil
+}
+
+func resolveAuthor(args, metaObj map[string]any, footerAgent, callerAgent string) string {
+	if v, ok := metaObj["written_by"].(string); ok && strings.TrimSpace(v) != "" {
+		return normalizeAgentName(v)
+	}
+	if v, ok := args["author_id"].(string); ok && strings.TrimSpace(v) != "" {
+		return normalizeAgentName(v)
+	}
+	if footerAgent != "" {
+		return footerAgent
+	}
+	return normalizeAgentName(callerAgent)
+}
+
+func parseLimitArg(v any, def int) int {
+	switch n := v.(type) {
+	case json.Number:
+		if i, err := n.Int64(); err == nil && i > 0 {
+			return int(i)
+		}
+	case float64:
+		if int(n) > 0 {
+			return int(n)
+		}
+	case int:
+		if n > 0 {
+			return n
+		}
+	}
+	return def
+}
+
+func parseOptionalFloat(v any) *float64 {
+	switch n := v.(type) {
+	case json.Number:
+		if f, err := n.Float64(); err == nil && !math.IsNaN(f) && !math.IsInf(f, 0) {
+			return &f
+		}
+	case float64:
+		if !math.IsNaN(n) && !math.IsInf(n, 0) {
+			return &n
+		}
+	}
+	return nil
+}
+
+func toFloat64(v any) float64 {
+	switch n := v.(type) {
+	case json.Number:
+		f, _ := n.Float64()
+		return f
+	case float64:
+		return n
+	case int:
+		return float64(n)
+	}
+	return 0
+}
+
+// postprocessToolCall enriches tool responses for B1, B6, B8, B9.
+func postprocessToolCall(ctx context.Context, b *Bridge, toolName string, rawArgs json.RawMessage, state preprocessState, result *mcp.CallToolResult) {
+	if result == nil || result.IsError || len(result.Content) != 1 {
+		return
+	}
+	textContent, ok := result.Content[0].(*mcp.TextContent)
+	if !ok {
+		return
+	}
+	raw := bytes.TrimSpace([]byte(textContent.Text))
+	if len(raw) == 0 || raw[0] != '{' {
+		return
+	}
+	var payload map[string]any
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.UseNumber()
+	if err := dec.Decode(&payload); err != nil || payload == nil {
+		return
+	}
+
+	modified := false
+	switch toolName {
+	case "mnemosyne_remember":
+		if payload["status"] == "stored" {
+			preview, _ := payload["content_preview"].(string)
+			payload["input_length"] = state.inputLength
+			payload["stored_length"] = state.effectiveLength
+			payload["preview_length"] = utf8.RuneCountInString(preview)
+			payload["truncated"] = false
+			payload["preview_truncated"] = state.effectiveLength > rememberPreviewCap
+			payload["content_has_written_by_footer"] = state.hasWrittenByFooter
+			if state.attributedTo != "" {
+				payload["attributed_to"] = state.attributedTo
+			}
+			if state.metadataNormalized {
+				payload["metadata_normalized"] = true
+			}
+			modified = true
+		}
+
+	case "mnemosyne_shared_remember":
+		if payload["status"] == "stored_shared" {
+			preview, _ := payload["content_preview"].(string)
+			payload["input_length"] = state.inputLength
+			payload["stored_length"] = state.effectiveLength
+			payload["preview_length"] = utf8.RuneCountInString(preview)
+			payload["recall_cap"] = recallContentCap
+			payload["truncated"] = state.effectiveLength > recallContentCap
+			payload["preview_truncated"] = state.effectiveLength > sharedRememberPreviewCap
+			payload["stored_content"] = state.effectiveContent
+			payload["content_has_written_by_footer"] = state.hasWrittenByFooter
+			if state.attributedTo != "" {
+				payload["attributed_to"] = state.attributedTo
+			}
+			if state.metadataNormalized {
+				payload["metadata_normalized"] = true
+			}
+			modified = true
+		}
+
+	case "mnemosyne_validate":
+		if prev, ok := payload["previous_content"].(string); ok {
+			prevLen := utf8.RuneCountInString(prev)
+			payload["previous_content_length"] = prevLen
+			payload["previous_content_preview_cap"] = validatePreviousPreviewCap
+			payload["previous_content_truncated"] = prevLen >= validatePreviousPreviewCap
+			modified = true
+		}
+
+	case "mnemosyne_stats":
+		if statsMap, ok := payload["stats"].(map[string]any); ok {
+			if legacyTotal, hasLegacy := statsMap["total_memories"]; hasLegacy {
+				statsMap["legacy_total_memories"] = legacyTotal
+			}
+			if beamMap, ok := statsMap["beam"].(map[string]any); ok {
+				var wmTotal, emTotal int64
+				if wm, ok := beamMap["working_memory"].(map[string]any); ok {
+					wmTotal = int64(toFloat64(wm["total"]))
+				}
+				if em, ok := beamMap["episodic_memory"].(map[string]any); ok {
+					emTotal = int64(toFloat64(em["total"]))
+				}
+				statsMap["active_beam_total_memories"] = wmTotal + emTotal
+				statsMap["total_memories_note"] = "In beam mode, active memories are in stats.beam.working_memory.total + stats.beam.episodic_memory.total (active_beam_total_memories); total_memories counts only the legacy memories table."
+			}
+			modified = true
+		}
+
+	case "mnemosyne_recall", "mnemosyne_shared_recall":
+		enrichAndRerankRecallPayload(ctx, b, toolName, rawArgs, state, payload)
+		modified = true
+	}
+
+	if modified {
+		if encoded, err := json.Marshal(payload); err == nil {
+			textContent.Text = string(encoded)
+		}
+	}
+}
+
+func enrichAndRerankRecallPayload(ctx context.Context, b *Bridge, toolName string, rawArgs json.RawMessage, state preprocessState, payload map[string]any) {
+	results, _ := payload["results"].([]any)
+
+	// B6: If upstream returned 0 hits for a multi-token query, try decomposing into high-signal tokens.
+	if len(results) == 0 && strings.TrimSpace(state.query) != "" {
+		tokens := extractFallbackTokens(state.query)
+		if len(tokens) >= 2 && b != nil && b.backend != nil {
+			merged, usedTokens := runTokenDecompositionFallback(ctx, b, toolName, rawArgs, tokens, state.requestedLimit*2)
+			if len(merged) > 0 {
+				results = merged
+				payload["results"] = results
+				payload["count"] = len(results)
+				payload["fallback_used"] = true
+				payload["fallback_strategy"] = "token_decomposition"
+				payload["fallback_tokens"] = usedTokens
+			}
+		}
+		if len(results) == 0 {
+			payload["zero_result_diagnosis"] = "0 memories matched the upstream lexical gate. Try fewer, space-separated technical keywords or identifiers (1-2 terms) instead of a long multi-word or particle-heavy query."
+		}
+	}
+
+	// B9 + B1: Annotate truncation/length fields and apply balanced hybrid re-ranking.
+	vw, fw, iw := resolveHybridWeights(state.vecWeight, state.ftsWeight, state.importanceWeight)
+	queryHasCJK := containsCJK(state.query)
+	queryTokens := extractContentTokens(state.query)
+
+	anyTruncated := false
+	canRerank := len(results) > 1
+	for _, rawItem := range results {
+		item, ok := rawItem.(map[string]any)
+		if !ok {
+			continue
+		}
+		content, _ := item["content"].(string)
+		cLen := utf8.RuneCountInString(content)
+		truncated := cLen >= recallContentCap
+		if truncated {
+			anyTruncated = true
+		}
+		item["content_length"] = cLen
+		item["recall_cap"] = recallContentCap
+		item["truncated"] = truncated
+		if toolName == "mnemosyne_recall" && truncated {
+			item["full_retrieval_tool"] = "mnemosyne_get"
+		}
+
+		origScore := toFloat64(item["score"])
+		if _, exists := item["upstream_score"]; !exists {
+			item["upstream_score"] = origScore
+		}
+		vecScore := toFloat64(item["dense_score"])
+		ftsScore := toFloat64(item["fts_score"])
+		if ftsScore == 0 {
+			ftsScore = toFloat64(item["keyword_score"])
+		}
+		impScore := toFloat64(item["importance"])
+		decay := toFloat64(item["recency_decay"])
+		if decay <= 0 {
+			decay = 1.0
+		}
+
+		// Apply hybrid re-ranking when vector similarity or CJK query tokens are present.
+		if vecScore > 0 || (queryHasCJK && len(queryTokens) > 0) {
+			effectiveFTS := ftsScore
+			if len(queryTokens) > 0 {
+				ratio := tokenSubstringMatchRatio(content, queryTokens)
+				if queryHasCJK {
+					// Dampen CJK single-character scatter inflation where fts_score=1.0
+					// even though 0 contiguous query words appear in content.
+					effectiveFTS = 0.4*ftsScore + 0.6*ratio
+				} else if ftsScore == 0 && ratio > 0 {
+					effectiveFTS = ratio
+				}
+				item["token_match_ratio"] = math.Round(ratio*10000) / 10000
+			}
+			var hybrid float64
+			if vecScore > 0 {
+				hybrid = vecScore*vw + effectiveFTS*fw + impScore*iw
+			} else {
+				// Vector score unavailable (e.g. unindexed bank); re-normalize fts + importance.
+				denom := fw + iw
+				if denom <= 0 {
+					denom = 1.0
+				}
+				hybrid = (effectiveFTS*fw + impScore*iw) / denom
+			}
+			// Gentle recency modulation (85% base + 15% recency decay).
+			hybrid = hybrid * (0.85 + 0.15*decay)
+			item["score"] = math.Round(hybrid*10000) / 10000
+			item["reranked"] = true
+		}
+	}
+
+	if canRerank {
+		sort.SliceStable(results, func(i, j int) bool {
+			mi, _ := results[i].(map[string]any)
+			mj, _ := results[j].(map[string]any)
+			return toFloat64(mi["score"]) > toFloat64(mj["score"])
+		})
+		if state.requestedLimit > 0 && len(results) > state.requestedLimit {
+			results = results[:state.requestedLimit]
+			// Recalculate anyTruncated after slicing to limit.
+			anyTruncated = false
+			for _, r := range results {
+				if m, ok := r.(map[string]any); ok {
+					if t, _ := m["truncated"].(bool); t {
+						anyTruncated = true
+					}
+				}
+			}
+		}
+		payload["results"] = results
+		payload["count"] = len(results)
+	}
+
+	payload["recall_content_cap"] = recallContentCap
+	payload["any_truncated"] = anyTruncated
+}
+
+func resolveHybridWeights(vecW, ftsW, impW *float64) (float64, float64, float64) {
+	vw, fw, iw := 0.5, 0.3, 0.2
+	if vecW != nil && *vecW >= 0 {
+		vw = *vecW
+	}
+	if ftsW != nil && *ftsW >= 0 {
+		fw = *ftsW
+	}
+	if impW != nil && *impW >= 0 {
+		iw = *impW
+	}
+	sum := vw + fw + iw
+	if sum <= 0 {
+		return 0.5, 0.3, 0.2
+	}
+	return vw / sum, fw / sum, iw / sum
+}
+
+func containsCJK(s string) bool {
+	for _, r := range s {
+		if unicode.Is(unicode.Han, r) || unicode.Is(unicode.Hiragana, r) || unicode.Is(unicode.Katakana, r) {
+			return true
+		}
+	}
+	return false
+}
+
+// extractContentTokens splits a query into meaningful contiguous tokens, excluding
+// standalone Japanese particles and single-character punctuation.
+func extractContentTokens(query string) []string {
+	rawFields := strings.FieldsFunc(query, func(r rune) bool {
+		return unicode.IsSpace(r) || strings.ContainsRune(",.;:!?()[]{}<>\"'、。・，．「」『』（）【】｜/\\", r)
+	})
+	var tokens []string
+	seen := map[string]bool{}
+	for _, f := range rawFields {
+		t := strings.ToLower(strings.TrimSpace(f))
+		if t == "" || japaneseParticles[t] {
+			continue
+		}
+		// Strip trailing common Japanese particles glued to ASCII/kanji words when token is long enough.
+		for _, suffix := range []string{"について", "に関する", "とは", "での", "への", "から", "まで"} {
+			if strings.HasSuffix(t, suffix) && utf8.RuneCountInString(t) > utf8.RuneCountInString(suffix)+1 {
+				t = strings.TrimSuffix(t, suffix)
+				break
+			}
+		}
+		if utf8.RuneCountInString(t) < 2 || japaneseParticles[t] {
+			continue
+		}
+		if !seen[t] {
+			seen[t] = true
+			tokens = append(tokens, t)
+		}
+	}
+	return tokens
+}
+
+func tokenSubstringMatchRatio(content string, tokens []string) float64 {
+	if len(tokens) == 0 {
+		return 0
+	}
+	lowerContent := strings.ToLower(content)
+	matched := 0
+	for _, tok := range tokens {
+		if strings.Contains(lowerContent, tok) {
+			matched++
+		}
+	}
+	return float64(matched) / float64(len(tokens))
+}
+
+// extractFallbackTokens selects up to 3 high-signal tokens from a multi-word query
+// for B6 fallback when the full query hits 0 results due to the upstream lexical gate.
+func extractFallbackTokens(query string) []string {
+	tokens := extractContentTokens(query)
+	var filtered []string
+	for _, t := range tokens {
+		if englishStopwords[t] {
+			continue
+		}
+		filtered = append(filtered, t)
+	}
+	if len(filtered) < 2 {
+		return nil
+	}
+	// Prioritize technical/ASCII identifiers or longer tokens.
+	sort.SliceStable(filtered, func(i, j int) bool {
+		li := utf8.RuneCountInString(filtered[i])
+		lj := utf8.RuneCountInString(filtered[j])
+		return li > lj
+	})
+	if len(filtered) > 3 {
+		filtered = filtered[:3]
+	}
+	return filtered
+}
+
+func runTokenDecompositionFallback(ctx context.Context, b *Bridge, toolName string, rawArgs json.RawMessage, tokens []string, perTokenLimit int) ([]any, []string) {
+	if perTokenLimit < 5 {
+		perTokenLimit = 5
+	}
+	var baseArgs map[string]any
+	_ = json.Unmarshal(rawArgs, &baseArgs)
+	if baseArgs == nil {
+		baseArgs = map[string]any{}
+	}
+
+	seenIDs := map[string]bool{}
+	var merged []any
+	var usedTokens []string
+
+	for _, tok := range tokens {
+		subArgs := make(map[string]any, len(baseArgs))
+		for k, v := range baseArgs {
+			subArgs[k] = v
+		}
+		subArgs["query"] = tok
+		subArgs["limit"] = perTokenLimit
+		subRaw, err := json.Marshal(subArgs)
+		if err != nil {
+			continue
+		}
+		respRaw, err := b.backend.call(ctx, "tools/call", toolName, &mcp.CallToolParams{
+			Name: toolName, Arguments: json.RawMessage(subRaw),
+		})
+		if err != nil {
+			continue
+		}
+		res, err := b.decodeToolResult(toolName, respRaw)
+		if err != nil || res.IsError || len(res.Content) != 1 {
+			continue
+		}
+		tc, ok := res.Content[0].(*mcp.TextContent)
+		if !ok {
+			continue
+		}
+		var subPayload map[string]any
+		dec := json.NewDecoder(strings.NewReader(tc.Text))
+		dec.UseNumber()
+		if err := dec.Decode(&subPayload); err != nil {
+			continue
+		}
+		subResults, _ := subPayload["results"].([]any)
+		if len(subResults) > 0 {
+			usedTokens = append(usedTokens, tok)
+		}
+		for _, item := range subResults {
+			m, ok := item.(map[string]any)
+			if !ok {
+				continue
+			}
+			id, _ := m["id"].(string)
+			if id == "" || seenIDs[id] {
+				continue
+			}
+			seenIDs[id] = true
+			merged = append(merged, m)
+		}
+	}
+	return merged, usedTokens
+}
+
+// callRecallFull implements the composite mnemosyne_recall_full tool (B3).
+func (b *Bridge) callRecallFull(ctx context.Context, req *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+	// Dispatch to mnemosyne_recall first (including B6 fallback and B9 re-ranking).
+	recallReq := *req
+	recallParams := *req.Params
+	recallParams.Name = "mnemosyne_recall"
+	recallReq.Params = &recallParams
+
+	res, err := b.callTool(ctx, &recallReq)
+	if err != nil || res == nil || res.IsError || len(res.Content) != 1 {
+		return res, err
+	}
+	tc, ok := res.Content[0].(*mcp.TextContent)
+	if !ok {
+		return res, nil
+	}
+	var payload map[string]any
+	dec := json.NewDecoder(strings.NewReader(tc.Text))
+	dec.UseNumber()
+	if err := dec.Decode(&payload); err != nil {
+		return res, nil
+	}
+
+	bank, _ := payload["bank"].(string)
+	if bank == "" {
+		bank = "default"
+	}
+	results, _ := payload["results"].([]any)
+	anyTruncated := false
+
+	callCtx, cancel := context.WithTimeout(ctx, b.timeout)
+	defer cancel()
+
+	for _, rawItem := range results {
+		item, ok := rawItem.(map[string]any)
+		if !ok {
+			continue
+		}
+		id, _ := item["id"].(string)
+		if id == "" {
+			continue
+		}
+		getArgs, _ := json.Marshal(map[string]any{
+			"memory_id": id,
+			"bank":      bank,
+		})
+		getRaw, getErr := b.backend.call(callCtx, "tools/call", "mnemosyne_get", &mcp.CallToolParams{
+			Name:      "mnemosyne_get",
+			Arguments: json.RawMessage(getArgs),
+		})
+		fetched := false
+		if getErr == nil {
+			if getRes, decErr := b.decodeToolResult("mnemosyne_get", getRaw); decErr == nil && !getRes.IsError && len(getRes.Content) == 1 {
+				if getTC, ok := getRes.Content[0].(*mcp.TextContent); ok {
+					var getPayload map[string]any
+					gDec := json.NewDecoder(strings.NewReader(getTC.Text))
+					gDec.UseNumber()
+					if gDec.Decode(&getPayload) == nil && getPayload["status"] == "ok" {
+						if mem, ok := getPayload["memory"].(map[string]any); ok {
+							if fullContent, ok := mem["content"].(string); ok {
+								item["content"] = fullContent
+								item["content_length"] = utf8.RuneCountInString(fullContent)
+								item["truncated"] = false
+								item["full_content_fetched"] = true
+								delete(item, "full_retrieval_tool")
+								if meta, hasMeta := mem["metadata"]; hasMeta && item["metadata"] == nil {
+									item["metadata"] = meta
+								}
+								fetched = true
+							}
+						}
+					}
+				}
+			}
+		}
+		if !fetched {
+			item["full_content_fetched"] = false
+			if t, _ := item["truncated"].(bool); t {
+				anyTruncated = true
+			}
+		}
+	}
+
+	payload["any_truncated"] = anyTruncated
+	payload["full_fetch"] = true
+	if encoded, err := json.Marshal(payload); err == nil {
+		tc.Text = string(encoded)
+	}
+	return res, nil
+}

@@ -1,8 +1,118 @@
 // Command mnemosyne-mcp-bridge is a Go MCP bridge in front of an unmodified Mnemosyne MCP server.
 package main
 
-import "fmt"
+import (
+	"context"
+	"errors"
+	"flag"
+	"fmt"
+	"log/slog"
+	"net"
+	"net/http"
+	"os"
+	"os/signal"
+	"runtime/debug"
+	"syscall"
+	"time"
+
+	"github.com/TakashiSasaki/mnemosyne-mcp-bridge/internal/bridge"
+)
+
+// The Makefile supplies these when Go's automatic VCS stamping is unavailable
+// (for example in some shared-bare worktree layouts).
+var sourceRevision, sourceModified string
+
+func buildVersion() string {
+	version := "0.1.0"
+	revision, dirty := sourceRevision, sourceModified == "true"
+	if info, ok := debug.ReadBuildInfo(); ok {
+		for _, setting := range info.Settings {
+			switch setting.Key {
+			case "vcs.revision":
+				revision = setting.Value
+			case "vcs.modified":
+				dirty = setting.Value == "true"
+			}
+		}
+	}
+	if revision != "" {
+		version += "+local." + revision[:min(12, len(revision))]
+		if dirty {
+			version += ".dirty"
+		}
+	}
+	return version
+}
 
 func main() {
-	fmt.Println("mnemosyne-mcp-bridge: scaffold (not implemented yet)")
+	if err := run(); err != nil {
+		slog.Error("mnemosyne-mcp-bridge stopped", "error", err)
+		os.Exit(1)
+	}
+}
+
+func run() error {
+	listen := flag.String("listen", "127.0.0.1:8787", "loopback HTTP listen address")
+	backend := flag.String("backend-url", "http://127.0.0.1:8797/mcp", "upstream Streamable HTTP Mnemosyne MCP endpoint")
+	protocol := flag.String("backend-protocol", "2025-06-18", "initialization-based backend protocol revision")
+	timeout := flag.Duration("request-timeout", 90*time.Second, "maximum backend request duration")
+	keepalive := flag.Duration("keepalive-interval", 30*time.Second, "interval between backend pings")
+	probeTimeout := flag.Duration("backend-probe-timeout", 5*time.Second, "deadline for a backend ping")
+	serverName := flag.String("server-name", "mnemosyne-mcp-bridge", "MCP server identity advertised to clients")
+	serverTitle := flag.String("server-title", "Mnemosyne Memory Bridge", "human-readable MCP server display title")
+	serverWebsite := flag.String("server-website-url", "", "public website advertised in MCP server metadata")
+	defaultAuthor := flag.String("default-author", "", "optional fallback author attribution for memory writes")
+	showVersion := flag.Bool("version", false, "print version and Git build identity")
+	flag.Parse()
+	if *showVersion {
+		fmt.Println("mnemosyne-mcp-bridge " + buildVersion())
+		return nil
+	}
+	if *keepalive <= 0 || *probeTimeout <= 0 {
+		return errors.New("keepalive interval and probe timeout must be positive")
+	}
+	host, _, err := net.SplitHostPort(*listen)
+	if err != nil || net.ParseIP(host) == nil || !net.ParseIP(host).IsLoopback() {
+		return errors.New("listen address must use a loopback IP and port")
+	}
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	b, err := bridge.New(ctx, bridge.Config{
+		BackendURL:        *backend,
+		BackendProtocol:   *protocol,
+		Version:           buildVersion(),
+		RequestTimeout:    *timeout,
+		KeepAliveInterval: *keepalive,
+		ProbeTimeout:      *probeTimeout,
+		ServerName:        *serverName,
+		ServerTitle:       *serverTitle,
+		ServerWebsiteURL:  *serverWebsite,
+		DefaultAuthor:     *defaultAuthor,
+	})
+	if err != nil {
+		return err
+	}
+	defer b.Close()
+	listener, err := net.Listen("tcp", *listen)
+	if err != nil {
+		return err
+	}
+	server := &http.Server{Handler: b.Handler(), ReadHeaderTimeout: 5 * time.Second, IdleTimeout: 60 * time.Second}
+	serveErr := make(chan error, 1)
+	go func() { serveErr <- server.Serve(listener) }()
+	slog.Info("mnemosyne-mcp-bridge ready", "version", buildVersion(), "listen", listener.Addr().String(), "backend_url", *backend)
+	var result error
+	select {
+	case <-ctx.Done():
+	case err := <-serveErr:
+		if !errors.Is(err, http.ErrServerClosed) {
+			result = err
+		}
+	}
+	shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	if err := server.Shutdown(shutdownCtx); err != nil {
+		_ = server.Close()
+	}
+	return result
 }
