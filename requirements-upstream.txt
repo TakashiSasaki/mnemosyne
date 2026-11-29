@@ -1,0 +1,7 @@
+# Pinned dependencies for the standalone upstream Mnemosyne MCP server
+# managed independently of Hermes via `uv`.
+mnemosyne-memory[mcp]==4.0.0
+sqlite-vec==0.1.9
+numpy>=2.0
+httpx>=0.27
+uvicorn>=0.34

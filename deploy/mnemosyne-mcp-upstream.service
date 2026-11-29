@@ -1,17 +1,24 @@
 [Unit]
-Description=Unmodified Upstream Mnemosyne MCP Streamable HTTP server (internal backend for mnemosyne-mcp-bridge)
+Description=Unmodified Upstream Mnemosyne MCP Streamable HTTP server (standalone backend for mnemosyne-mcp-bridge)
 After=network-online.target
 Wants=network-online.target
 
 [Service]
 Type=simple
-Environment=HERMES_HOME=/home/ubuntu/.hermes
-Environment=MNEMOSYNE_HOME=/home/ubuntu/.hermes/mnemosyne
-Environment=MNEMOSYNE_DB_PATH=/home/ubuntu/.hermes/mnemosyne/data/mnemosyne.db
+# Upstream diagnose.py / mcp_server.py fall back to ~/.hermes when HERMES_HOME is unset.
+# Pointing HERMES_HOME to /home/ubuntu/.local/share confines all legacy fallbacks
+# (such as $HERMES_HOME/mnemosyne/logs) to /home/ubuntu/.local/share/mnemosyne/
+# with zero references to /home/ubuntu/.hermes.
+Environment=HERMES_HOME=/home/ubuntu/.local/share
+Environment=MNEMOSYNE_HOME=/home/ubuntu/.local/share/mnemosyne
+Environment=MNEMOSYNE_DATA_DIR=/home/ubuntu/.local/share/mnemosyne/data
+Environment=MNEMOSYNE_DB_PATH=/home/ubuntu/.local/share/mnemosyne/data/mnemosyne.db
+Environment=MNEMOSYNE_SHARED_DB_PATH=/home/ubuntu/.local/share/mnemosyne/data/shared/mnemosyne.db
+Environment=MNEMOSYNE_BACKUP_DIR=/home/ubuntu/.local/share/mnemosyne/backups
 Environment=MNEMOSYNE_LEXICAL_GATE_MIN=0.15
 Environment=MNEMOSYNE_RECALL_CONTENT_CAP=100000
-EnvironmentFile=/home/ubuntu/.hermes/.env
-ExecStart=/usr/bin/env -u MNEMOSYNE_EMBEDDING_API_KEY /data/mnemosyne-mcp-bridge/main/scripts/run-upstream.sh --transport streamable-http --host 127.0.0.1 --port 8797
+EnvironmentFile=/home/ubuntu/.config/mnemosyne/env
+ExecStart=/data/mnemosyne-mcp-bridge/main/scripts/run-upstream.sh --transport streamable-http --host 127.0.0.1 --port 8797
 Restart=always
 RestartSec=3
 

@@ -1,33 +1,14 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-HERMES_HOME_DIR="${HERMES_HOME:-$HOME/.hermes}"
-HERMES_AGENT_DIR="$HERMES_HOME_DIR/hermes-agent"
-HERMES_BOOTSTRAP_PY="$HERMES_HOME_DIR/tools/python-3.14.9+20261021-linux-arm64/bin/python3"
+# Launch the unmodified upstream Mnemosyne MCP server from its standalone
+# uv-managed virtual environment (completely independent of Hermes).
+MNEMOSYNE_HOME_DIR="${MNEMOSYNE_HOME:-$HOME/.local/share/mnemosyne}"
+UPSTREAM_PYTHON="${MNEMOSYNE_UPSTREAM_PYTHON:-$MNEMOSYNE_HOME_DIR/venv/bin/python}"
 
-if [ ! -x "$HERMES_BOOTSTRAP_PY" ]; then
-    HERMES_BOOTSTRAP_PY="$(command -v python3)"
-fi
-
-# Dynamically locate Hermes's active plugin virtual environment Python without creating any new venv.
-HERMES_PYTHON="$("$HERMES_BOOTSTRAP_PY" -c "
-import sys
-from pathlib import Path
-agent_path = Path('$HERMES_AGENT_DIR')
-if agent_path.exists():
-    sys.path.insert(0, str(agent_path))
-    try:
-        import pm.environments as pe
-        v = pe.selected_venv(agent_path)
-        print(pe.venv_python(v))
-    except Exception:
-        pass
-" 2>/dev/null || true)"
-
-if [ -z "$HERMES_PYTHON" ] || [ ! -x "$HERMES_PYTHON" ]; then
-    echo "Error: Could not locate active Hermes venv python under $HERMES_AGENT_DIR" >&2
+if [ ! -x "$UPSTREAM_PYTHON" ]; then
+    echo "Error: Standalone Mnemosyne Python not found at $UPSTREAM_PYTHON" >&2
     exit 1
 fi
 
-# Launch the unmodified upstream Mnemosyne MCP server module directly.
-exec "$HERMES_PYTHON" -m mnemosyne.cli mcp "$@"
+exec "$UPSTREAM_PYTHON" -m mnemosyne.cli mcp "$@"
