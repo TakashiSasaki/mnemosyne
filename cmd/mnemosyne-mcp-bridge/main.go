@@ -23,7 +23,7 @@ import (
 var sourceRevision, sourceModified string
 
 func buildVersion() string {
-	version := "0.1.0"
+	version := "0.2.0"
 	revision, dirty := sourceRevision, sourceModified == "true"
 	if info, ok := debug.ReadBuildInfo(); ok {
 		for _, setting := range info.Settings {
@@ -65,6 +65,8 @@ func run() error {
 	recallCap := flag.Int("recall-cap", bridge.DefaultRecallCap, "upstream recall content cap in characters (should match MNEMOSYNE_RECALL_CONTENT_CAP)")
 	maxWriteChars := flag.Int("max-write-chars", bridge.DefaultMaxWriteChars, "maximum characters accepted for new/updated memories (<0 disables)")
 	maxSharedWriteChars := flag.Int("max-shared-write-chars", bridge.DefaultMaxSharedWriteChars, "maximum effective characters accepted for shared surface memories (<0 disables)")
+	sharedDBPath := flag.String("shared-db-path", os.Getenv("MNEMOSYNE_SHARED_DB_PATH"), "optional path to shared surface SQLite DB (auto-discovered from mnemosyne_shared_stats when empty)")
+	sharedKeysDBPath := flag.String("shared-keys-db-path", "", "optional path to bridge shared keys SQLite DB (defaults beside shared-db-path)")
 	showVersion := flag.Bool("version", false, "print version and Git build identity")
 	flag.Parse()
 	if *showVersion {
@@ -94,6 +96,8 @@ func run() error {
 		RecallCap:           *recallCap,
 		MaxWriteChars:       *maxWriteChars,
 		MaxSharedWriteChars: *maxSharedWriteChars,
+		SharedDBPath:        *sharedDBPath,
+		SharedKeysDBPath:    *sharedKeysDBPath,
 	})
 	if err != nil {
 		return err

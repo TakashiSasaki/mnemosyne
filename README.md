@@ -15,17 +15,26 @@ client (Antigravity / ChatGPT tunnel / Caddy HTTPS / Hermes)
    - Upstream runs with `MNEMOSYNE_RECALL_CONTENT_CAP=100000` so `mnemosyne_recall` and `mnemosyne_shared_recall` return full untruncated memories (matching `--recall-cap=100000`).
    - Enriches `mnemosyne_remember`, `mnemosyne_shared_remember`, `mnemosyne_recall`, `mnemosyne_shared_recall`, and `mnemosyne_validate` responses with `input_length`, `stored_length`, `content_length`, `recall_cap`, and `truncated` flags.
    - Returns full `stored_content` on `mnemosyne_shared_remember` and enforces write-size caps (`--max-write-chars=2000` on `remember`/`update`/`remember_canonical`/`validate(update)`/`batch`, `--max-shared-write-chars=1000` effective chars on `shared_remember`), rejecting over-length writes with split guidance.
-3. **Composite Full-Text Recall (`B3`, `mnemosyne_recall_full`)**:
+3. **Single-Call Shared Memory Readback (`B10`, `mnemosyne_shared_get` & `mnemosyne_get`)**:
+   - Adds `mnemosyne_shared_get` (`memory_id` or `key`) for pure-read, 1-call retrieval of shared surface memories (`sf_...` IDs and keyed rules) with strict store isolation (never reads private tenant banks).
+   - Extends `mnemosyne_get` with `store='surface'|'private'` (and `bank='surface'|'shared'` alias + automatic `sf_...` shared lookup when `bank`/`store` are omitted) and enriches store/recall responses with `get_tool` and `get_arguments`.
+4. **Machine-Readable Write Rejections & Public Schema Enums (`B11`)**:
+   - Publishes explicit `enum` lists for `kind` (`meta`, `preference`, `correction`, `identity`) and `veracity` (`stated`, `inferred`, `tool`, `imported`, `unknown`) in `tools/list`.
+   - Aligns MCP `isError=true` with structured rejection payloads (`ok: false`, `stored: false`, `error_code`, `field`, `received`, `allowed_values`) so clients reliably distinguish saved vs rejected calls.
+5. **Keyed Shared Rule Revisions & Optimistic Concurrency (`B12`)**:
+   - Adds optional `key`, `expected_version`, and `expected_memory_id` to `mnemosyne_shared_remember` backed by persistent `bridge_shared_keys.db`.
+   - Re-sending the same `key` + body is an idempotent no-op (`revision_status='unchanged'`); updating the body supersedes the prior `sf_...` row cleanly (`revision_status='updated'`, active count = 1); stale revisions fail with `error_code='VERSION_CONFLICT'`.
+6. **Composite Full-Text Recall (`B3`, `mnemosyne_recall_full`)**:
    - Adds `mnemosyne_recall_full`, which runs hybrid `mnemosyne_recall` and automatically fetches full, untruncated `content` (and `metadata`) via `mnemosyne_get` for each hit in a single call.
-4. **Metadata & Attribution Normalization (`B4`, `B5`)**:
+7. **Metadata & Attribution Normalization (`B4`, `B5`)**:
    - Normalizes array `metadata` (e.g. `["tag1", "tag2"]` -> `{"tags": ["tag1", "tag2"]}`) across `mnemosyne_remember`, `mnemosyne_shared_remember`, and `mnemosyne_batch`.
    - Extracts `[written_by: <agent> ...]` footers or client metadata to populate `metadata.written_by` automatically.
-5. **Lexical Gate Recovery & Hybrid CJK Re-Ranking (`B6`, `B9`)**:
+8. **Lexical Gate Recovery & Hybrid CJK Re-Ranking (`B6`, `B9`)**:
    - Pairs with `MNEMOSYNE_LEXICAL_GATE_MIN=0.15` on the upstream service and adds automatic token-decomposition fallback when a multi-token query returns 0 hits.
    - Re-ranks recall results using balanced hybrid weights (`0.5 vec + 0.3 fts + 0.2 importance` modulated by `recency_decay`) and dampens CJK single-character scatter FTS inflation using contiguous query-token match ratios.
-6. **Active BEAM Memory Counts (`B8`)**:
+9. **Active BEAM Memory Counts (`B8`)**:
    - Enriches `mnemosyne_stats` with `active_beam_total_memories` (`working_memory.total + episodic_memory.total`) alongside `legacy_total_memories`.
-7. **Session Resilience & Schema Drift Detection**:
+10. **Session Resilience & Schema Drift Detection**:
    - Maintains a keepalive-probed upstream session with automatic session replacement and SHA-256 catalog fingerprint verification.
    - Exposes `GET /healthz` with readiness, version (`<base>+local.<short-sha>[.dirty]`), tool count, and catalog fingerprint.
 

@@ -45,12 +45,17 @@ type Config struct {
 	RecallCap           int
 	MaxWriteChars       int
 	MaxSharedWriteChars int
+	SharedDBPath        string
+	SharedKeysDBPath    string
 }
 
 // Bridge owns a backend session and a snapshot of its tools and prompts.
 type Bridge struct {
 	backend             *managedBackend
 	server              *mcp.Server
+	sharedStore         *sharedStore
+	hasSharedStatsTool  bool
+	hasSharedForgetTool bool
 	logger              *slog.Logger
 	timeout             time.Duration
 	version             string
@@ -136,7 +141,13 @@ func New(ctx context.Context, cfg Config) (_ *Bridge, err error) {
 	if cfg.MaxSharedWriteChars == 0 {
 		cfg.MaxSharedWriteChars = DefaultMaxSharedWriteChars
 	}
+	shStore, err := newSharedStore(cfg.SharedDBPath, cfg.SharedKeysDBPath)
+	if err != nil {
+		_ = session.Close()
+		return nil, fmt.Errorf("initialize shared store: %w", err)
+	}
 	b := &Bridge{
+		sharedStore:         shStore,
 		timeout:             cfg.RequestTimeout,
 		logger:              cfg.Logger,
 		version:             cfg.Version,
@@ -153,6 +164,9 @@ func New(ctx context.Context, cfg Config) (_ *Bridge, err error) {
 		}
 		if err != nil {
 			_ = session.Close()
+			if b.sharedStore != nil {
+				_ = b.sharedStore.Close()
+			}
 		}
 	}()
 	catalog, err := readCatalog(connectCtx, session)
@@ -205,9 +219,16 @@ func New(ctx context.Context, cfg Config) (_ *Bridge, err error) {
 			b.server.AddTool(&tool, b.callTool)
 			b.tools++
 		}
+		b.hasSharedStatsTool = seen["mnemosyne_shared_stats"]
+		b.hasSharedForgetTool = seen["mnemosyne_shared_forget"]
 		if seen["mnemosyne_recall"] && !seen["mnemosyne_recall_full"] {
 			fullTool := buildRecallFullTool(recallSchema)
 			b.server.AddTool(fullTool, b.callRecallFull)
+			b.tools++
+		}
+		if seen["mnemosyne_shared_remember"] && !seen["mnemosyne_shared_get"] {
+			sharedGetTool := buildSharedGetTool()
+			b.server.AddTool(sharedGetTool, b.callSharedGet)
 			b.tools++
 		}
 	}
@@ -244,6 +265,9 @@ func New(ctx context.Context, cfg Config) (_ *Bridge, err error) {
 			return nil
 		},
 	})
+	if b.hasSharedStatsTool && cfg.SharedDBPath == "" {
+		b.ensureSharedDBDiscovered(connectCtx)
+	}
 	return b, nil
 }
 
@@ -288,6 +312,21 @@ func (b *Bridge) callTool(ctx context.Context, req *mcp.CallToolRequest) (*mcp.C
 	ctx = context.WithValue(ctx, callRefKey{}, ref)
 
 	callerAgent := clientAgentFromMeta(req.Params.Meta, b.defaultAuthor)
+	if req.Params.Name == "mnemosyne_shared_remember" {
+		res, oc, shErr := b.executeSharedRemember(ctx, req, callerAgent, &responseBytes)
+		outcome = oc
+		return res, shErr
+	}
+	if req.Params.Name == "mnemosyne_get" {
+		if intercepted, handled := b.interceptGetIfShared(ctx, req.Params.Arguments); handled {
+			outcome = "ok"
+			if intercepted.IsError {
+				outcome = "rejected_precheck"
+			}
+			return intercepted, nil
+		}
+	}
+
 	processedArgs, preState, shortCircuitResult := preprocessToolCall(req.Params.Name, req.Params.Arguments, callerAgent, b.limits())
 	if shortCircuitResult != nil {
 		outcome = "rejected_precheck"
@@ -428,5 +467,12 @@ func (b *Bridge) Handler() http.Handler {
 	return http.NewCrossOriginProtection().Handler(mux)
 }
 
-func (b *Bridge) Close() error { return b.backend.Close() }
-func (b *Bridge) Wait() error  { <-b.backend.done; return nil }
+func (b *Bridge) Close() error {
+	err1 := b.backend.Close()
+	var err2 error
+	if b.sharedStore != nil {
+		err2 = b.sharedStore.Close()
+	}
+	return errors.Join(err1, err2)
+}
+func (b *Bridge) Wait() error { <-b.backend.done; return nil }

@@ -88,18 +88,23 @@ func normalizeAgentName(raw string) string {
 }
 
 // adjustToolDefinition updates upstream tool descriptions and schemas to document
-// caps, full-text recall behavior, and accept array/object metadata cleanly.
+// caps, full-text recall behavior, enums, retrieval tools, and accept array/object metadata cleanly.
 func adjustToolDefinition(tool *mcp.Tool, lim behaviorLimits) {
 	switch tool.Name {
 	case "mnemosyne_shared_remember":
 		if lim.MaxSharedWriteChars > 0 {
 			tool.Description = strings.TrimSpace(tool.Description) +
-				fmt.Sprintf(" Note: New shared memories are limited to <= %d effective characters (including the 'Surface <kind>: ' prefix); over-length writes are rejected with guidance to split into compact notes or use mnemosyne_remember (bank='default'). Reads via mnemosyne_shared_recall return full untruncated content (up to %d characters).", lim.MaxSharedWriteChars, lim.RecallCap)
+				fmt.Sprintf(" Note: New shared memories are limited to <= %d effective characters (including the 'Surface <kind>: ' prefix); over-length or invalid writes return isError=true with machine-readable error_code. Pass optional 'key' for idempotent shared rule revisions (revision_status: 'created' | 'unchanged' | 'updated') and 'expected_version' / 'expected_memory_id' for conflict detection. Read back in one call via mnemosyne_shared_get (by memory_id or key). Reads via mnemosyne_shared_recall return full untruncated content (up to %d characters).", lim.MaxSharedWriteChars, lim.RecallCap)
 		}
+		adjustSharedRememberSchema(&tool.InputSchema)
 		relaxMetadataSchema(&tool.InputSchema)
 	case "mnemosyne_shared_recall":
 		tool.Description = strings.TrimSpace(tool.Description) +
-			fmt.Sprintf(" Note: Returns full untruncated content up to %d characters (indicated by content_length and truncated fields). Multi-word queries use hybrid re-ranking and automatic token fallback when the upstream lexical gate returns 0 hits.", lim.RecallCap)
+			fmt.Sprintf(" Note: Returns full untruncated content up to %d characters (indicated by content_length and truncated fields). Multi-word queries use hybrid re-ranking and automatic token fallback when the upstream lexical gate returns 0 hits. To fetch a known shared memory directly without search, call mnemosyne_shared_get(memory_id='sf_...') or mnemosyne_shared_get(key='...').", lim.RecallCap)
+	case "mnemosyne_get":
+		tool.Description = strings.TrimSpace(tool.Description) +
+			" Note: Supports both private bank IDs and shared surface IDs ('sf_...' or store='surface', or via mnemosyne_shared_get) with strict store isolation."
+		adjustGetSchema(&tool.InputSchema)
 	case "mnemosyne_recall":
 		tool.Description = strings.TrimSpace(tool.Description) +
 			fmt.Sprintf(" Note: Returns full untruncated content up to %d characters (indicated by content_length and truncated fields). If truncated=true, call mnemosyne_get or mnemosyne_recall_full.", lim.RecallCap)
@@ -111,7 +116,10 @@ func adjustToolDefinition(tool *mcp.Tool, lim behaviorLimits) {
 			tool.Description = strings.TrimSpace(tool.Description) +
 				" Note: content_preview in the response shows only the first 100 characters (input_length, stored_length, and truncated=false are also returned)."
 		}
+		adjustRememberVeracitySchema(&tool.InputSchema)
 		relaxMetadataSchema(&tool.InputSchema)
+	case "mnemosyne_batch":
+		adjustBatchSchema(&tool.InputSchema)
 	case "mnemosyne_update":
 		if lim.MaxWriteChars > 0 {
 			tool.Description = strings.TrimSpace(tool.Description) +
@@ -232,9 +240,13 @@ func normalizeMetadataValue(val any) (map[string]any, bool) {
 	}
 }
 
-func rejectTooLongResult(toolName string, inputLen, effectiveLen, maxLen, maxBodyLen int, guidance string) *mcp.CallToolResult {
+func rejectTooLongResult(toolName, fieldName string, inputLen, effectiveLen, maxLen, maxBodyLen int, guidance string) *mcp.CallToolResult {
 	errPayload := map[string]any{
+		"ok":              false,
+		"stored":          false,
 		"error":           guidance,
+		"error_code":      "CONTENT_TOO_LONG",
+		"field":           fieldName,
 		"status":          "rejected_too_long",
 		"tool":            toolName,
 		"input_length":    inputLen,
@@ -249,6 +261,7 @@ func rejectTooLongResult(toolName string, inputLen, effectiveLen, maxLen, maxBod
 	}
 	encoded, _ := json.Marshal(errPayload)
 	return &mcp.CallToolResult{
+		IsError: true,
 		Content: []mcp.Content{&mcp.TextContent{Text: string(encoded)}},
 	}
 }
@@ -282,9 +295,23 @@ func preprocessToolCall(toolName string, rawArgs json.RawMessage, callerAgent st
 
 	switch toolName {
 	case "mnemosyne_remember":
+		rawVeracity, verPresent, verOK := parseStrictStringArg(args, "veracity")
+		if !verOK {
+			return rawArgs, state, structuredRejectionResult(toolName, "error", "INVALID_VERACITY", "veracity",
+				fmt.Sprintf("invalid veracity %q: veracity must be one of: %s", rawVeracity, strings.Join(AllowedVeracityValues, ", ")),
+				true, map[string]any{"received": rawVeracity, "allowed_values": AllowedVeracityValues})
+		}
+		if verPresent && strings.TrimSpace(rawVeracity) != "" {
+			normVer := strings.ToLower(strings.TrimSpace(rawVeracity))
+			if !isAllowedString(normVer, AllowedVeracityValues) {
+				return rawArgs, state, structuredRejectionResult(toolName, "error", "INVALID_VERACITY", "veracity",
+					fmt.Sprintf("invalid veracity %q: veracity must be one of: %s", rawVeracity, strings.Join(AllowedVeracityValues, ", ")),
+					true, map[string]any{"received": rawVeracity, "allowed_values": AllowedVeracityValues})
+			}
+		}
 		if lim.MaxWriteChars > 0 && state.inputLength > lim.MaxWriteChars {
 			return rawArgs, state, rejectTooLongResult(
-				toolName, state.inputLength, 0, lim.MaxWriteChars, lim.MaxWriteChars,
+				toolName, "content", state.inputLength, 0, lim.MaxWriteChars, lim.MaxWriteChars,
 				fmt.Sprintf("content exceeds the %d-character write limit (input_length=%d). Please split this memory into atomic notes of <= %d characters each.",
 					lim.MaxWriteChars, state.inputLength, lim.MaxWriteChars),
 			)
@@ -308,52 +335,10 @@ func preprocessToolCall(toolName string, rawArgs json.RawMessage, callerAgent st
 		state.effectiveContent = content
 		state.effectiveLength = state.inputLength
 
-	case "mnemosyne_shared_remember":
-		metaObj, norm := normalizeMetadataValue(args["metadata"])
-		if norm {
-			state.metadataNormalized = true
-			changed = true
-		}
-		author := resolveAuthor(args, metaObj, state.attributedTo, callerAgent)
-		if author != "" {
-			state.attributedTo = author
-			if _, exists := metaObj["written_by"]; !exists {
-				metaObj["written_by"] = author
-				changed = true
-			}
-		}
-		if changed || args["metadata"] != nil {
-			args["metadata"] = metaObj
-		}
-		trimmed := strings.TrimSpace(content)
-		kind, _ := args["kind"].(string)
-		if strings.TrimSpace(kind) == "" {
-			kind = "meta"
-		}
-		surfaceContent := computeSurfaceContent(trimmed, kind)
-		state.inputLength = utf8.RuneCountInString(trimmed)
-		state.effectiveContent = surfaceContent
-		state.effectiveLength = utf8.RuneCountInString(surfaceContent)
-		prefixOverhead := state.effectiveLength - state.inputLength
-		if prefixOverhead < 0 {
-			prefixOverhead = 0
-		}
-		if lim.MaxSharedWriteChars > 0 && trimmed != "" && state.effectiveLength > lim.MaxSharedWriteChars {
-			maxBodyLen := lim.MaxSharedWriteChars - prefixOverhead
-			if maxBodyLen < 0 {
-				maxBodyLen = 0
-			}
-			return rawArgs, state, rejectTooLongResult(
-				toolName, state.inputLength, state.effectiveLength, lim.MaxSharedWriteChars, maxBodyLen,
-				fmt.Sprintf("content exceeds the %d-character shared_remember write limit (input_length=%d, effective_length=%d including 'Surface %s: ' prefix, max_body_length=%d). Please split this note into compact shared memories of <= %d effective characters each.",
-					lim.MaxSharedWriteChars, state.inputLength, state.effectiveLength, strings.ToLower(strings.TrimSpace(kind)), maxBodyLen, lim.MaxSharedWriteChars),
-			)
-		}
-
 	case "mnemosyne_update":
 		if lim.MaxWriteChars > 0 && state.inputLength > lim.MaxWriteChars {
 			return rawArgs, state, rejectTooLongResult(
-				toolName, state.inputLength, 0, lim.MaxWriteChars, lim.MaxWriteChars,
+				toolName, "content", state.inputLength, 0, lim.MaxWriteChars, lim.MaxWriteChars,
 				fmt.Sprintf("updated content exceeds the %d-character write limit (input_length=%d). Please split or summarize to <= %d characters.",
 					lim.MaxWriteChars, state.inputLength, lim.MaxWriteChars),
 			)
@@ -365,7 +350,7 @@ func preprocessToolCall(toolName string, rawArgs json.RawMessage, callerAgent st
 		newLen := utf8.RuneCountInString(newContent)
 		if action == "update" && lim.MaxWriteChars > 0 && newLen > lim.MaxWriteChars {
 			return rawArgs, state, rejectTooLongResult(
-				toolName, newLen, 0, lim.MaxWriteChars, lim.MaxWriteChars,
+				toolName, "new_content", newLen, 0, lim.MaxWriteChars, lim.MaxWriteChars,
 				fmt.Sprintf("new_content exceeds the %d-character write limit (input_length=%d). Please split or summarize to <= %d characters.",
 					lim.MaxWriteChars, newLen, lim.MaxWriteChars),
 			)
@@ -376,7 +361,7 @@ func preprocessToolCall(toolName string, rawArgs json.RawMessage, callerAgent st
 		bodyLen := utf8.RuneCountInString(body)
 		if lim.MaxWriteChars > 0 && bodyLen > lim.MaxWriteChars {
 			return rawArgs, state, rejectTooLongResult(
-				toolName, bodyLen, 0, lim.MaxWriteChars, lim.MaxWriteChars,
+				toolName, "body", bodyLen, 0, lim.MaxWriteChars, lim.MaxWriteChars,
 				fmt.Sprintf("canonical body exceeds the %d-character write limit (input_length=%d). Please keep canonical entries <= %d characters.",
 					lim.MaxWriteChars, bodyLen, lim.MaxWriteChars),
 			)
@@ -406,7 +391,7 @@ func preprocessToolCall(toolName string, rawArgs json.RawMessage, callerAgent st
 					opLen := utf8.RuneCountInString(opContent)
 					if opLen > lim.MaxWriteChars {
 						return rawArgs, state, rejectTooLongResult(
-							toolName, opLen, 0, lim.MaxWriteChars, lim.MaxWriteChars,
+							toolName, fmt.Sprintf("operations[%d].content", i), opLen, 0, lim.MaxWriteChars, lim.MaxWriteChars,
 							fmt.Sprintf("operations[%d].content exceeds the %d-character write limit (input_length=%d). Please split into entries of <= %d characters.",
 								i, lim.MaxWriteChars, opLen, lim.MaxWriteChars),
 						)
@@ -509,9 +494,9 @@ func toFloat64(v any) float64 {
 	return 0
 }
 
-// postprocessToolCall enriches tool responses for B1, B6, B8, B9.
+// postprocessToolCall enriches tool responses for B1, B6, B8, B9, retrieval hints, and consistent error flags.
 func postprocessToolCall(ctx context.Context, b *Bridge, toolName string, rawArgs json.RawMessage, state preprocessState, result *mcp.CallToolResult) {
-	if result == nil || result.IsError || len(result.Content) != 1 {
+	if result == nil || len(result.Content) != 1 {
 		return
 	}
 	textContent, ok := result.Content[0].(*mcp.TextContent)
@@ -533,11 +518,59 @@ func postprocessToolCall(ctx context.Context, b *Bridge, toolName string, rawArg
 	if b != nil {
 		lim = b.limits()
 	}
+
+	// Ensure MCP isError and structured error_code align whenever upstream returns an error or filtered rejection.
+	if errMsg, hasErr := payload["error"].(string); hasErr && errMsg != "" {
+		result.IsError = true
+		payload["ok"] = false
+		if _, hasCode := payload["error_code"]; !hasCode {
+			payload["error_code"] = classifyUpstreamErrorCode(errMsg)
+		}
+		if _, hasStatus := payload["status"]; !hasStatus {
+			payload["status"] = "error"
+		}
+		if isMutationTool(toolName) {
+			payload["stored"] = false
+		}
+		if encoded, err := json.Marshal(payload); err == nil {
+			textContent.Text = string(encoded)
+		}
+		return
+	}
+
+	if isMutationTool(toolName) && (payload["status"] == "filtered" || payload["status"] == "filtered_shared") {
+		result.IsError = true
+		payload["ok"] = false
+		payload["stored"] = false
+		payload["error_code"] = "WRITE_POLICY_FILTERED"
+		payload["error"] = "memory write was rejected by upstream write admission policy"
+		if encoded, err := json.Marshal(payload); err == nil {
+			textContent.Text = string(encoded)
+		}
+		return
+	}
+
+	if result.IsError {
+		return
+	}
+
 	modified := false
 	switch toolName {
 	case "mnemosyne_remember":
 		if payload["status"] == "stored" {
 			preview, _ := payload["content_preview"].(string)
+			memID, _ := payload["memory_id"].(string)
+			bank, _ := payload["bank"].(string)
+			if bank == "" {
+				bank = "default"
+			}
+			payload["ok"] = true
+			payload["stored"] = true
+			payload["store"] = "private"
+			payload["get_tool"] = "mnemosyne_get"
+			if memID != "" {
+				payload["get_arguments"] = map[string]any{"memory_id": memID, "bank": bank}
+			}
 			payload["input_length"] = state.inputLength
 			payload["stored_length"] = state.effectiveLength
 			payload["preview_length"] = utf8.RuneCountInString(preview)
@@ -556,27 +589,37 @@ func postprocessToolCall(ctx context.Context, b *Bridge, toolName string, rawArg
 			modified = true
 		}
 
-	case "mnemosyne_shared_remember":
-		if payload["status"] == "stored_shared" {
-			preview, _ := payload["content_preview"].(string)
-			payload["input_length"] = state.inputLength
-			payload["stored_length"] = state.effectiveLength
-			payload["preview_length"] = utf8.RuneCountInString(preview)
-			payload["recall_cap"] = lim.RecallCap
-			if lim.MaxSharedWriteChars > 0 {
-				payload["max_write_chars"] = lim.MaxSharedWriteChars
-			}
-			payload["truncated"] = state.effectiveLength > lim.RecallCap
-			payload["preview_truncated"] = state.effectiveLength > sharedRememberPreviewCap
-			payload["stored_content"] = state.effectiveContent
-			payload["content_has_written_by_footer"] = state.hasWrittenByFooter
-			if state.attributedTo != "" {
-				payload["attributed_to"] = state.attributedTo
-			}
-			if state.metadataNormalized {
-				payload["metadata_normalized"] = true
-			}
+	case "mnemosyne_update":
+		if payload["status"] == "updated" {
+			payload["ok"] = true
+			payload["stored"] = true
 			modified = true
+		} else if payload["status"] == "not_found" {
+			result.IsError = true
+			payload["ok"] = false
+			payload["stored"] = false
+			payload["error_code"] = "MEMORY_NOT_FOUND"
+			payload["error"] = "memory_id not found"
+			modified = true
+		}
+
+	case "mnemosyne_remember_canonical":
+		if st, _ := payload["status"].(string); st == "created" || st == "unchanged" || st == "updated" || st == "stored" {
+			payload["ok"] = true
+			payload["stored"] = true
+			modified = true
+		}
+
+	case "mnemosyne_shared_forget":
+		if payload["status"] == "deleted" && b != nil && b.sharedStore != nil {
+			if memID, _ := payload["memory_id"].(string); memID != "" {
+				b.sharedStore.retireByMemoryID(ctx, memID)
+			}
+		}
+
+	case "mnemosyne_shared_stats":
+		if dbPath, _ := payload["shared_db"].(string); dbPath != "" && b != nil && b.sharedStore != nil {
+			b.sharedStore.setSharedDBPathIfEmpty(dbPath)
 		}
 
 	case "mnemosyne_validate":
@@ -586,6 +629,13 @@ func postprocessToolCall(ctx context.Context, b *Bridge, toolName string, rawArg
 			payload["previous_content_preview_cap"] = validatePreviousPreviewCap
 			payload["previous_content_truncated"] = prevLen >= validatePreviousPreviewCap
 			modified = true
+		}
+		if b != nil && b.sharedStore != nil && payload["store"] == "surface" {
+			act, _ := payload["status"].(string)
+			memID, _ := payload["memory_id"].(string)
+			if memID != "" && (act == "validation_delete" || act == "validation_invalidate") {
+				b.sharedStore.retireByMemoryID(ctx, memID)
+			}
 		}
 
 	case "mnemosyne_stats":
@@ -604,6 +654,19 @@ func postprocessToolCall(ctx context.Context, b *Bridge, toolName string, rawArg
 				statsMap["active_beam_total_memories"] = wmTotal + emTotal
 				statsMap["total_memories_note"] = "In beam mode, active memories are in stats.beam.working_memory.total + stats.beam.episodic_memory.total (active_beam_total_memories); total_memories counts only the legacy memories table."
 			}
+			modified = true
+		}
+
+	case "mnemosyne_get":
+		if payload["status"] == "ok" {
+			payload["ok"] = true
+			payload["found"] = true
+			payload["store"] = "private"
+			modified = true
+		} else if payload["status"] == "not_found" {
+			payload["ok"] = true
+			payload["found"] = false
+			payload["store"] = "private"
 			modified = true
 		}
 
@@ -740,6 +803,33 @@ func enrichAndRerankRecallPayload(ctx context.Context, b *Bridge, toolName strin
 	}
 	if _, hasTopK := payload["top_k"]; hasTopK && state.requestedLimit > 0 {
 		payload["top_k"] = state.requestedLimit
+	}
+
+	if toolName == "mnemosyne_shared_recall" {
+		if dbPath, _ := payload["shared_db"].(string); dbPath != "" && b != nil && b.sharedStore != nil {
+			b.sharedStore.setSharedDBPathIfEmpty(dbPath)
+		}
+		payload["store"] = "surface"
+		payload["get_tool"] = "mnemosyne_shared_get"
+		if b != nil && b.sharedStore != nil {
+			b.sharedStore.enrichSharedRecallResults(ctx, results)
+		}
+	} else if toolName == "mnemosyne_recall" {
+		bank, _ := payload["bank"].(string)
+		if bank == "" {
+			bank = "default"
+		}
+		payload["store"] = "private"
+		payload["get_tool"] = "mnemosyne_get"
+		for _, rawItem := range results {
+			if item, ok := rawItem.(map[string]any); ok {
+				if id, _ := item["id"].(string); id != "" {
+					item["store"] = "private"
+					item["get_tool"] = "mnemosyne_get"
+					item["get_arguments"] = map[string]any{"memory_id": id, "bank": bank}
+				}
+			}
+		}
 	}
 
 	payload["recall_content_cap"] = recallCap
