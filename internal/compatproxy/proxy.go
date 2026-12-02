@@ -25,6 +25,8 @@ const (
 	DefaultMaxResponseBytes int64 = 4 << 20
 	// DefaultMaxConcurrency bounds concurrent upstream requests to 4.
 	DefaultMaxConcurrency = 4
+	// DefaultMaxQueue bounds requests waiting for a concurrency slot to 4 (8 total in-flight + queued).
+	DefaultMaxQueue = 4
 	// DefaultRequestTimeout matches Mnemosyne's 60s client timeout.
 	DefaultRequestTimeout = 60 * time.Second
 )
@@ -38,6 +40,7 @@ type Config struct {
 	MaxRequestBytes   int64
 	MaxResponseBytes  int64
 	MaxConcurrency    int
+	MaxQueue          int // 0 uses DefaultMaxQueue; negative disables queueing (fail-fast 503).
 	RequestTimeout    time.Duration
 	Logger            *slog.Logger
 }
@@ -50,6 +53,7 @@ type Proxy struct {
 	maxReqBytes  int64
 	maxRespBytes int64
 	timeout      time.Duration
+	queueSem     chan struct{}
 	sem          chan struct{}
 	client       *http.Client
 	logger       *slog.Logger
@@ -81,6 +85,12 @@ func New(cfg Config) (*Proxy, error) {
 	maxConc := cfg.MaxConcurrency
 	if maxConc <= 0 {
 		maxConc = DefaultMaxConcurrency
+	}
+	maxQueue := DefaultMaxQueue
+	if cfg.MaxQueue < 0 {
+		maxQueue = 0
+	} else if cfg.MaxQueue > 0 {
+		maxQueue = cfg.MaxQueue
 	}
 	timeout := cfg.RequestTimeout
 	if timeout <= 0 {
@@ -123,6 +133,7 @@ func New(cfg Config) (*Proxy, error) {
 		maxRespBytes: maxResp,
 		timeout:      timeout,
 		sem:          make(chan struct{}, maxConc),
+		queueSem:     make(chan struct{}, maxConc+maxQueue),
 		client:       client,
 		logger:       logger,
 	}, nil
@@ -173,8 +184,14 @@ func (p *Proxy) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if ct := r.Header.Get("Content-Type"); ct != "" {
-		mediaType, _, err := mime.ParseMediaType(ct)
+	ctVals := r.Header.Values("Content-Type")
+	if len(ctVals) > 1 {
+		p.logOutcome(r.Method, r.URL.Path, http.StatusUnsupportedMediaType, start, "unsupported_media_type", RequestMeta{}, responseMeta{})
+		writeJSONError(w, http.StatusUnsupportedMediaType, "invalid_request_error", "unsupported_media_type", "", "multiple Content-Type headers are not allowed")
+		return
+	}
+	if len(ctVals) == 1 {
+		mediaType, _, err := mime.ParseMediaType(ctVals[0])
 		if err != nil || mediaType != "application/json" {
 			p.logOutcome(r.Method, r.URL.Path, http.StatusUnsupportedMediaType, start, "unsupported_media_type", RequestMeta{}, responseMeta{})
 			writeJSONError(w, http.StatusUnsupportedMediaType, "invalid_request_error", "unsupported_media_type", "", "Content-Type must be application/json")
@@ -209,16 +226,30 @@ func (p *Proxy) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	ctx, cancel := context.WithTimeout(r.Context(), p.timeout)
+	defer cancel()
+
 	select {
-	case p.sem <- struct{}{}:
-		defer func() { <-p.sem }()
-	case <-r.Context().Done():
-		p.logOutcome(r.Method, r.URL.Path, 499, start, "canceled", reqMeta, responseMeta{})
+	case p.queueSem <- struct{}{}:
+		defer func() { <-p.queueSem }()
+	default:
+		p.logOutcome(r.Method, r.URL.Path, http.StatusServiceUnavailable, start, "overloaded", reqMeta, responseMeta{})
+		writeJSONError(w, http.StatusServiceUnavailable, "server_error", "server_busy", "", "proxy concurrency capacity exceeded")
 		return
 	}
 
-	ctx, cancel := context.WithTimeout(r.Context(), p.timeout)
-	defer cancel()
+	select {
+	case p.sem <- struct{}{}:
+		defer func() { <-p.sem }()
+	case <-ctx.Done():
+		if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+			p.logOutcome(r.Method, r.URL.Path, http.StatusServiceUnavailable, start, "queue_timeout", reqMeta, responseMeta{})
+			writeJSONError(w, http.StatusServiceUnavailable, "server_error", "server_busy", "", "proxy concurrency wait timed out")
+			return
+		}
+		p.logOutcome(r.Method, r.URL.Path, 499, start, "canceled", reqMeta, responseMeta{})
+		return
+	}
 
 	upReq, err := http.NewRequestWithContext(ctx, http.MethodPost, p.upstreamURL, bytes.NewReader(transformedBody))
 	if err != nil {
@@ -226,6 +257,8 @@ func (p *Proxy) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusInternalServerError, "server_error", "internal_error", "", "failed to build upstream request")
 		return
 	}
+	// Clear GetBody so net/http (including HTTP/2 Transport) cannot automatically replay a chargeable POST.
+	upReq.GetBody = nil
 	// Set strictly allowlisted outbound headers; omit hop-by-hop and forwarding headers.
 	upReq.Header.Set("Authorization", "Bearer "+token)
 	upReq.Header.Set("Content-Type", "application/json")
@@ -256,6 +289,10 @@ func (p *Proxy) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 			writeJSONError(w, http.StatusGatewayTimeout, "server_error", "upstream_timeout", "", "upstream response timed out")
 			return
 		}
+		if errors.Is(r.Context().Err(), context.Canceled) {
+			p.logOutcome(r.Method, r.URL.Path, 499, start, "canceled", reqMeta, responseMeta{})
+			return
+		}
 		p.logOutcome(r.Method, r.URL.Path, http.StatusBadGateway, start, "upstream_read_error", reqMeta, responseMeta{})
 		writeJSONError(w, http.StatusBadGateway, "server_error", "upstream_error", "", "failed to read upstream response")
 		return
@@ -263,6 +300,11 @@ func (p *Proxy) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 	if int64(len(respBody)) > p.maxRespBytes {
 		p.logOutcome(r.Method, r.URL.Path, http.StatusBadGateway, start, "upstream_response_too_large", reqMeta, responseMeta{})
 		writeJSONError(w, http.StatusBadGateway, "server_error", "upstream_response_too_large", "", "upstream response exceeds maximum size")
+		return
+	}
+	if resp.StatusCode >= 300 && resp.StatusCode < 400 {
+		p.logOutcome(r.Method, r.URL.Path, http.StatusBadGateway, start, "upstream_redirect_forbidden", reqMeta, responseMeta{})
+		writeJSONError(w, http.StatusBadGateway, "server_error", "upstream_redirect_forbidden", "", "upstream redirect is forbidden")
 		return
 	}
 

@@ -20,11 +20,13 @@ Accordingly, the `gpt-6-luna` profile:
 - Drops `temperature` and `stop`.
 - Preserves `messages`, `model`, `response_format`, and all unrelated fields verbatim (no default `response_format` injection, no automatic token-budget increase, no model fallback).
 
-## Semantics & Behavioral Notes
+## Semantics, Behavioral Notes & Conditional Limitations
 
-- **Sampling (`temperature` removal)**: Because `gpt-6-luna` rejects non-default `temperature` (e.g. `0`) and only supports the default (`1`), dropping `temperature` changes deterministic `temperature=0` requests to model-default sampling (`1`).
+- **Sampling (`temperature` removal & determinism loss)**: Because `gpt-6-luna` rejects non-default `temperature` (e.g. `0`) and only supports the default (`1`), dropping `temperature` changes deterministic `temperature=0` requests to model-default sampling (`1`). Callers cannot rely on `temperature=0` for repeatable/deterministic extraction outputs.
 - **Token budget (`max_completion_tokens`)**: On reasoning-capable models, `max_completion_tokens` caps combined reasoning + visible output tokens. The proxy preserves the caller's integer budget verbatim without inflating it; callers sending small budgets may receive empty visible content with `finish_reason="length"` if reasoning consumes the budget.
 - **No streaming**: Requests with `stream: true` are rejected with `HTTP 400` (`streaming_not_supported`).
+- **Loopback HTTP & LLM conflict detector**: Mnemosyne's LLM conflict detector rejects non-HTTPS base URLs (`http://127.0.0.1:...`) when enabled. Because `openai-compat-proxy` is a loopback-only HTTP server without TLS termination, conflict detection is unsupported over `http://127.0.0.1:8798/v1` and must remain disabled when using this proxy.
+- **Upstream LLM double call**: Unmodified Mnemosyne `remember(..., extract=True)` may issue multiple Chat Completions requests per invocation (for example, extraction plus secondary processing/conflict checks when enabled). Each outbound call is billed independently by OpenAI; the proxy enforces `upReq.GetBody = nil` so the proxy itself never adds automatic retries on top.
 
 ## Endpoints & Unsupported Surfaces
 
@@ -35,11 +37,11 @@ Accordingly, the `gpt-6-luna` profile:
 ## Security & Operational Bounds
 
 - **Loopback only**: Default `127.0.0.1:8798`; non-loopback or hostname listen addresses are rejected at startup. No public Caddy or tunnel exposure.
-- **Fixed upstream**: Hardcoded to `https://api.openai.com/v1/chat/completions` in `cmd/openai-compat-proxy`. Redirects are disabled (`http.ErrUseLastResponse`) and `Location` headers are never forwarded. Ambient `HTTP_PROXY`/`HTTPS_PROXY` env vars are ignored (`Transport.Proxy = nil`).
-- **Header hygiene**: Inbound hop-by-hop and forwarding headers (`Connection`, `X-Forwarded-*`, `Forwarded`, `X-Real-IP`, `Via`, etc.) are not forwarded.
+- **Fixed upstream**: Hardcoded to `https://api.openai.com/v1/chat/completions` in `cmd/openai-compat-proxy`. Redirects are disabled (`http.ErrUseLastResponse`); any `3xx` upstream response is converted to `502 Bad Gateway` (`upstream_redirect_forbidden`) and `Location` headers are never forwarded. Ambient `HTTP_PROXY`/`HTTPS_PROXY` env vars are ignored (`Transport.Proxy = nil`).
+- **Header hygiene**: Inbound hop-by-hop and forwarding headers (`Connection`, `X-Forwarded-*`, `Forwarded`, `X-Real-IP`, `Via`, etc.) are not forwarded. Duplicate `Authorization` or `Content-Type` headers are rejected (`401` / `415`).
 - **Auth**: Requires a single valid `Authorization: Bearer <token>` header; forwarded upstream without storing or logging the key.
-- **Strict JSON**: Rejects malformed JSON, trailing data, non-object bodies, duplicate JSON keys at any depth, and ambiguous parameter types.
-- **Resource bounds**: Request body max `2 MiB` (`413`), response body max `4 MiB` (`502`), max concurrency `4`, upstream timeout `60s` (`504`) with client cancellation propagation, zero automatic paid POST retries.
+- **Strict JSON**: Rejects malformed JSON, trailing data, non-object bodies, duplicate JSON keys at any depth, JSON nesting deeper than `64` levels (`400`), and ambiguous parameter types.
+- **Resource bounds**: Request body max `2 MiB` (`413`), response body max `4 MiB` (`502`), max concurrency `4` with bounded queue (`4`, returning `503 server_busy` on saturation or wait timeout), request/upstream timeout `60s` (`504`) applied before semaphore acquisition (aligned with `http.Server.WriteTimeout = RequestTimeout + 20s`), client cancellation propagation (`499 canceled` including during response reads), and `upReq.GetBody = nil` to prevent `net/http` (HTTP/1.1 or HTTP/2) from automatically retrying chargeable POSTs.
 - **Log hygiene**: Logs only allowlisted metadata (`method`, `path`, `status`, `duration_ms`, `outcome`, allowlisted `model`, `transforms`, numeric `usage`, allowlisted `finish_reason`). Never logs request bodies, prompts, arbitrary keys, raw upstream errors, or credentials.
 
 ## Build, Run & Rollback
@@ -52,6 +54,17 @@ make build-openai-compat-proxy
 
 Systemd template: [`deploy/openai-compat-proxy.service`](../deploy/openai-compat-proxy.service).
 
-**Rollback** (if ever enabled in production):
-1. Restore `MNEMOSYNE_LLM_BASE_URL=https://api.openai.com/v1` in `~/.config/mnemosyne/env` and restart `mnemosyne-mcp-upstream.service`.
-2. `systemctl --user disable --now openai-compat-proxy.service`.
+### Environment Variables, Fallback & Systemd Ordering
+
+- **`MNEMOSYNE_LLM_API_KEY` vs `OPENAI_API_KEY`**: Mnemosyne 4.0.0 checks `MNEMOSYNE_LLM_API_KEY` first and falls back to `OPENAI_API_KEY` when `MNEMOSYNE_LLM_API_KEY` is unset. Keep credentials only in `~/.config/mnemosyne/env` (never in unit files or Git).
+- **Base URL & Model**: When routing through the proxy, set `MNEMOSYNE_LLM_BASE_URL=http://127.0.0.1:8798/v1` and `MNEMOSYNE_LLM_MODEL=gpt-6-luna`.
+- **Systemd ordering**: If enabled in production, `openai-compat-proxy.service` must start before `mnemosyne-mcp-upstream.service` (e.g. add `Wants=openai-compat-proxy.service` and `After=openai-compat-proxy.service` in a drop-in for `mnemosyne-mcp-upstream.service`).
+
+### Rollback (if ever enabled in production)
+
+> **Warning**: Reverting *only* `MNEMOSYNE_LLM_BASE_URL=https://api.openai.com/v1` while leaving `MNEMOSYNE_LLM_MODEL=gpt-6-luna` will **fail with HTTP 400** because unmodified Mnemosyne 4.0.0 sends `max_tokens`, `temperature=0`, and `stop` directly to OpenAI, which `gpt-6-luna` rejects.
+
+1. Restore the complete backed-up LLM configuration in `~/.config/mnemosyne/env` (`MNEMOSYNE_LLM_BASE_URL`, `MNEMOSYNE_LLM_MODEL`, `MNEMOSYNE_LLM_API_KEY` / `OPENAI_API_KEY`, and any provider settings), **or** explicitly disable remote LLM extraction if no compatible direct model is configured.
+2. Remove any `openai-compat-proxy.service` systemd drop-in dependency on `mnemosyne-mcp-upstream.service`, run `systemctl --user daemon-reload`, and restart `mnemosyne-mcp-upstream.service` (and `mnemosyne-mcp-bridge.service` if needed).
+3. Verify service availability (`GET /healthz` on the bridge and a basic MCP tool call).
+4. Disable and stop the proxy: `systemctl --user disable --now openai-compat-proxy.service`.

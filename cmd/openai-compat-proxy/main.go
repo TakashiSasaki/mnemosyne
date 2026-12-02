@@ -98,8 +98,10 @@ func run() error {
 		Handler:           p.Handler(),
 		ReadHeaderTimeout: 5 * time.Second,
 		ReadTimeout:       15 * time.Second,
-		WriteTimeout:      *timeout + 10*time.Second,
-		IdleTimeout:       60 * time.Second,
+		// WriteTimeout covers ReadTimeout (15s) + RequestTimeout + response write margin
+		// so the server never drops a paid upstream response before it is flushed.
+		WriteTimeout: *timeout + 20*time.Second,
+		IdleTimeout:  60 * time.Second,
 	}
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)

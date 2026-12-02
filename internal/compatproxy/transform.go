@@ -10,6 +10,9 @@ import (
 	"strings"
 )
 
+// MaxJSONDepth bounds nested JSON objects and arrays to prevent stack/memory exhaustion.
+const MaxJSONDepth = 64
+
 // ModelProfile defines parameter compatibility transforms for an allowlisted model.
 type ModelProfile struct {
 	ConvertMaxTokens bool
@@ -194,7 +197,7 @@ func parseStrictJSONObject(data []byte) (map[string]any, error) {
 	dec := json.NewDecoder(bytes.NewReader(data))
 	dec.UseNumber()
 
-	val, err := decodeStrictValue(dec)
+	val, err := decodeStrictValue(dec, 0)
 	if err != nil {
 		return nil, err
 	}
@@ -209,7 +212,7 @@ func parseStrictJSONObject(data []byte) (map[string]any, error) {
 	return obj, nil
 }
 
-func decodeStrictValue(dec *json.Decoder) (any, error) {
+func decodeStrictValue(dec *json.Decoder, depth int) (any, error) {
 	tok, err := dec.Token()
 	if err != nil {
 		return nil, errors.New("malformed JSON")
@@ -217,6 +220,10 @@ func decodeStrictValue(dec *json.Decoder) (any, error) {
 	delim, ok := tok.(json.Delim)
 	if !ok {
 		return tok, nil
+	}
+	nextDepth := depth + 1
+	if nextDepth > MaxJSONDepth {
+		return nil, fmt.Errorf("JSON nesting depth exceeds maximum (%d)", MaxJSONDepth)
 	}
 	switch delim {
 	case '{':
@@ -233,7 +240,7 @@ func decodeStrictValue(dec *json.Decoder) (any, error) {
 			if _, exists := obj[key]; exists {
 				return nil, errors.New("duplicate JSON key")
 			}
-			val, err := decodeStrictValue(dec)
+			val, err := decodeStrictValue(dec, nextDepth)
 			if err != nil {
 				return nil, err
 			}
@@ -247,7 +254,7 @@ func decodeStrictValue(dec *json.Decoder) (any, error) {
 	case '[':
 		arr := make([]any, 0)
 		for dec.More() {
-			val, err := decodeStrictValue(dec)
+			val, err := decodeStrictValue(dec, nextDepth)
 			if err != nil {
 				return nil, err
 			}
