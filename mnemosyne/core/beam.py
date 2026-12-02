@@ -2520,7 +2520,9 @@ def _write_locked_transaction(
 
 
 @contextlib.contextmanager
-def _deferred_commits(conn: sqlite3.Connection, *, immediate: bool = False):
+def _deferred_commits(
+    conn: sqlite3.Connection, *, immediate: bool = False, max_attempts: int = 3
+):
     """Defer nested commits without stealing a caller-owned transaction.
 
     A BEAM-owned batch starts and commits its own transaction.  When a caller
@@ -2538,7 +2540,16 @@ def _deferred_commits(conn: sqlite3.Connection, *, immediate: bool = False):
     savepoint = conn._next_savepoint_name("deferred_commits")
     previously_deferred = conn._defer_commit
     if owns_transaction:
-        conn.execute("BEGIN IMMEDIATE" if immediate else "BEGIN")
+        begin_sql = "BEGIN IMMEDIATE" if immediate else "BEGIN"
+        for attempt in range(max_attempts):
+            try:
+                conn.execute(begin_sql)
+                break
+            except sqlite3.OperationalError as exc:
+                if immediate and _is_busy_error(exc) and attempt + 1 < max_attempts:
+                    time.sleep(0.05 * (2 ** attempt))
+                    continue
+                raise
     else:
         conn.execute(f"SAVEPOINT {savepoint}")
     conn._defer_commit = True
@@ -3191,17 +3202,18 @@ def _store_kg_triples(beam: "BeamMemory", triples, source: str = "") -> int:
         with _deferred_commits(beam.conn, immediate=True):
             kg = TripleStore(db_path=beam.db_path, conn=beam.conn)
             for subject, predicate, obj in triples:
-                kg.add(
+                row_id = kg.add(
                     subject,
                     predicate,
                     obj,
                     valid_from=valid_from,
                     source=source or "llm_extraction",
                 )
-                written += 1
+                if row_id is not None:
+                    written += 1
     except Exception as exc:
         written = 0
-        logger.debug("_store_kg_triples: non-fatal failure: %s", exc)
+        logger.warning("_store_kg_triples: non-fatal failure: %s", exc)
     return written
 
 

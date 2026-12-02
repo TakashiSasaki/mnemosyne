@@ -549,6 +549,16 @@ def _extract_facts_impl(text: str) -> Tuple[List[str], List[Tuple[str, str, str]
 _SCOPED_EXTRACT_CACHE = threading.local()
 
 
+class _ScopedExtractError:
+    """Sentinel caching an exception from _extract_facts_impl within a scope."""
+
+    __slots__ = ("exc", "wrapper_reported")
+
+    def __init__(self, exc: Exception) -> None:
+        self.exc = exc
+        self.wrapper_reported = False
+
+
 @contextlib.contextmanager
 def scoped_extract_cache():
     """Share one _extract_facts_impl() pass across extract_facts and
@@ -568,16 +578,17 @@ def _get_or_set_scoped_extract(
 ) -> Tuple[List[str], List[Tuple[str, str, str]]]:
     """Return cached scoped extraction output or run _extract_facts_impl once."""
     cached = scope.get(text)
+    if isinstance(cached, _ScopedExtractError):
+        raise cached.exc
     if cached is not None:
         return cached
     try:
         result = _extract_facts_impl(text)
-    except Exception:
-        # Cache an empty sentinel for the remainder of this scoped pass so a
-        # second accessor (e.g. extract_triples_for_beam after
-        # extract_facts_safe) does not re-run _extract_facts_impl or duplicate
-        # failure diagnostics, while preserving the original exception here.
-        scope[text] = ([], [])
+    except Exception as exc:
+        # Cache the exception sentinel for the remainder of this scoped pass so
+        # a second accessor does not re-run _extract_facts_impl(), while direct
+        # callers still observe the raised exception consistently.
+        scope[text] = _ScopedExtractError(exc)
         raise
     scope[text] = result
     return result
@@ -656,6 +667,30 @@ class _ExtractResultCache:
 _EXTRACT_CACHE = _ExtractResultCache()
 
 
+def _record_wrapper_failure_once(
+    text: str, exc: Exception, caller_name: str, msg_label: str
+) -> None:
+    """Record outer-wrapper diagnostics at most once per failed scoped entry."""
+    scope = getattr(_SCOPED_EXTRACT_CACHE, "store", None)
+    cached = scope.get(text) if scope is not None else None
+    if isinstance(cached, _ScopedExtractError):
+        if cached.wrapper_reported:
+            return
+        cached.wrapper_reported = True
+    from mnemosyne.extraction.diagnostics import get_diagnostics, _safe_for_log
+    diag = get_diagnostics()
+    diag.record_failure(
+        "wrapper", exc=exc, reason="outer_wrapper_caught"
+    )
+    diag.record_call(succeeded=False)
+    logger.warning(
+        "%s: %s raised: %s",
+        caller_name,
+        msg_label,
+        _safe_for_log(exc),
+    )
+
+
 def extract_triples_for_beam(text: str) -> List[Tuple[str, str, str]]:
     """Best-effort KG-triple accessor mirroring extract_facts_safe.
 
@@ -667,15 +702,8 @@ def extract_triples_for_beam(text: str) -> List[Tuple[str, str, str]]:
         _facts, kg_triples = extract_facts_with_triples(text)
         return kg_triples
     except Exception as e:
-        from mnemosyne.extraction.diagnostics import get_diagnostics, _safe_for_log
-        diag = get_diagnostics()
-        diag.record_failure(
-            "wrapper", exc=e, reason="outer_wrapper_caught"
-        )
-        diag.record_call(succeeded=False)
-        logger.warning(
-            "extract_triples_for_beam: extraction raised: %s",
-            _safe_for_log(e),
+        _record_wrapper_failure_once(
+            text, e, "extract_triples_for_beam", "extraction"
         )
         return []
 
@@ -696,14 +724,7 @@ def extract_facts_safe(text: str) -> List[str]:
     try:
         return extract_facts(text)
     except Exception as e:
-        from mnemosyne.extraction.diagnostics import get_diagnostics, _safe_for_log
-        diag = get_diagnostics()
-        diag.record_failure(
-            "wrapper", exc=e, reason="outer_wrapper_caught"
-        )
-        diag.record_call(succeeded=False)
-        logger.warning(
-            "extract_facts_safe: extract_facts() raised: %s",
-            _safe_for_log(e),
+        _record_wrapper_failure_once(
+            text, e, "extract_facts_safe", "extract_facts()"
         )
         return []

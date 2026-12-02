@@ -433,3 +433,168 @@ def test_scoped_extract_cache_nested_and_thread_local_isolation():
     assert calls_by_thread[main_tid] == 1
     assert len(calls_by_thread) == 2
     assert thread_b_result == [[("B", "has", "fact")]]
+
+
+def test_store_kg_triples_counts_only_admitted_writes(monkeypatch, tmp_path):
+    """_store_kg_triples must not increment written when TripleStore.add()
+    returns None due to write-policy filtering.
+    """
+    _isolate_env(monkeypatch, tmp_path)
+    from mnemosyne.core.beam import _store_kg_triples
+
+    db_path = tmp_path / "policy_count.db"
+    beam = BeamMemory(db_path=db_path, session_id="sess-policy-count")
+
+    triples = [
+        ("User", "likes", "Python"),
+        ("User", "has_secret", "DENIED_BY_POLICY"),
+        ("User", "uses", "SQLite"),
+    ]
+
+    def selective_admit(subject, predicate, obj, *, policy=None):
+        return obj != "DENIED_BY_POLICY"
+
+    with patch("mnemosyne.core.triples._admit_triple_fields", side_effect=selective_admit):
+        written = _store_kg_triples(beam, triples, "llm_extraction")
+
+    assert written == 2
+    active = TripleStore(db_path=db_path).query()
+    assert {(t["subject"], t["predicate"], t["object"]) for t in active} == {
+        ("User", "likes", "Python"),
+        ("User", "uses", "SQLite"),
+    }
+
+
+def test_deferred_commits_retries_transient_sqlite_busy_for_kg_triples(
+    monkeypatch, tmp_path
+):
+    """_deferred_commits(immediate=True) must retry BEGIN IMMEDIATE on
+    transient SQLITE_BUSY and persist KG triples once the lock clears.
+    """
+    import threading
+    import time
+    from mnemosyne.core.beam import _store_kg_triples
+
+    _isolate_env(monkeypatch, tmp_path)
+    db_path = tmp_path / "busy_retry.db"
+    beam = BeamMemory(db_path=db_path, session_id="sess-busy-retry")
+    # Shorten busy_timeout so the first BEGIN IMMEDIATE attempt hits SQLITE_BUSY
+    # while a concurrent writer holds the lock briefly (~80ms).
+    beam.conn.execute("PRAGMA busy_timeout = 10")
+
+    lock_acquired = threading.Event()
+    release_lock = threading.Event()
+
+    def hold_writer_lock():
+        blocker = sqlite3.connect(str(db_path), timeout=0.01)
+        try:
+            blocker.execute("BEGIN IMMEDIATE")
+            lock_acquired.set()
+            time.sleep(0.08)
+            blocker.rollback()
+        finally:
+            blocker.close()
+            release_lock.set()
+
+    t = threading.Thread(target=hold_writer_lock)
+    t.start()
+    assert lock_acquired.wait(timeout=5)
+
+    try:
+        written = _store_kg_triples(
+            beam, [("User", "uses", "WAL")], "llm_extraction"
+        )
+    finally:
+        release_lock.wait(timeout=5)
+        t.join(timeout=5)
+
+    assert written == 1
+    active = TripleStore(db_path=db_path).query()
+    assert {(t["subject"], t["predicate"], t["object"]) for t in active} == {
+        ("User", "uses", "WAL")
+    }
+
+
+def test_store_kg_triples_warns_when_sqlite_busy_exhausted_without_double_llm(
+    monkeypatch, tmp_path, caplog
+):
+    """When SQLITE_BUSY persists past bounded retries, solo BeamMemory.remember
+    remains best-effort, logs a warning, and does not re-call _extract_facts_impl.
+    """
+    _isolate_env(monkeypatch, tmp_path)
+    ext_mod._EXTRACT_CACHE._store.clear()
+
+    db_path = tmp_path / "busy_exhausted.db"
+    beam = BeamMemory(db_path=db_path, session_id="sess-busy-exhausted")
+    TripleStore(db_path=db_path, conn=beam.conn)  # ensure triples table exists
+
+    blocker = sqlite3.connect(str(db_path), timeout=0.01)
+    llm_calls = 0
+
+    def extract_once(text):
+        nonlocal llm_calls
+        llm_calls += 1
+        return (["User likes Go"], [("User", "likes", "Go")])
+
+    # Acquire the writer lock AFTER working_memory insert (so remember() reaches
+    # _store_kg_triples) by hooking _store_kg_triples's busy_timeout + lock.
+    from mnemosyne.core import beam as beam_mod
+    real_store_kg = beam_mod._store_kg_triples
+
+    def locked_store_kg(b, triples, source=""):
+        b.conn.execute("PRAGMA busy_timeout = 5")
+        blocker.execute("BEGIN IMMEDIATE")
+        try:
+            return real_store_kg(b, triples, source)
+        finally:
+            blocker.rollback()
+
+    with caplog.at_level(logging.WARNING, logger="mnemosyne.core.beam"):
+        with patch.object(ext_mod, "_extract_facts_impl", side_effect=extract_once), \
+             patch.object(beam_mod, "_store_kg_triples", side_effect=locked_store_kg):
+            mem_id = beam.remember("I like Go.", extract=True)
+
+    blocker.close()
+    assert mem_id is not None
+    assert llm_calls == 1
+    assert TripleStore(db_path=db_path).query() == []
+    assert "_store_kg_triples: non-fatal failure" in caplog.text
+
+
+def test_scoped_extract_cache_direct_call_reraises_and_wrapper_logs_once():
+    """Direct extract_facts / extract_facts_with_triples after an exception in
+    the same scoped_extract_cache must re-raise without re-invoking
+    _extract_facts_impl, while safe wrappers record diagnostics at most once.
+    """
+    import pytest
+    from mnemosyne.extraction.diagnostics import get_diagnostics
+
+    ext_mod._EXTRACT_CACHE._store.clear()
+    calls = 0
+
+    def boom(text):
+        nonlocal calls
+        calls += 1
+        raise RuntimeError("direct call failure")
+
+    diag = get_diagnostics()
+    wrapper_failures_before = diag.snapshot()["by_tier"]["wrapper"]["failures"]
+
+    with patch.object(ext_mod, "_extract_facts_impl", side_effect=boom):
+        with ext_mod.scoped_extract_cache():
+            with pytest.raises(RuntimeError, match="direct call failure"):
+                ext_mod.extract_facts("same input")
+            with pytest.raises(RuntimeError, match="direct call failure"):
+                ext_mod.extract_facts("same input")
+            with pytest.raises(RuntimeError, match="direct call failure"):
+                ext_mod.extract_facts_with_triples("same input")
+            assert calls == 1
+
+            # Safe wrappers share the same scoped error and record wrapper
+            # diagnostics only once across extract_facts_safe + extract_triples_for_beam.
+            assert ext_mod.extract_facts_safe("same input") == []
+            assert ext_mod.extract_triples_for_beam("same input") == []
+            assert calls == 1
+
+    wrapper_failures_after = diag.snapshot()["by_tier"]["wrapper"]["failures"]
+    assert wrapper_failures_after - wrapper_failures_before == 1

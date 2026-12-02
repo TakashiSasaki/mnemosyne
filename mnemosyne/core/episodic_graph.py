@@ -519,7 +519,12 @@ class EpisodicGraph:
         self.conn.commit()
     
     def store_fact(self, fact: Fact, memory_id: str, session_id: str = "default"):
-        """Store a fact in the database."""
+        """Store a fact in the database.
+
+        Subclasses overriding this method must accept ``session_id`` (e.g.
+        ``session_id: str = "default"`` or ``**kwargs``), as
+        ``BeamMemory._ingest_graph_and_veracity`` passes it by keyword.
+        """
         cursor = self.conn.cursor()
         cursor.execute("""
             INSERT OR REPLACE INTO facts
