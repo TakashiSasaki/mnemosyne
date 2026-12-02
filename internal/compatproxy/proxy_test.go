@@ -1,0 +1,513 @@
+package compatproxy
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"io"
+	"log/slog"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+)
+
+func newTestProxy(t *testing.T, upstreamURL string, opts ...func(*Config)) (*Proxy, *bytes.Buffer) {
+	t.Helper()
+	var logBuf bytes.Buffer
+	logger := slog.New(slog.NewJSONHandler(&logBuf, nil))
+	cfg := Config{
+		Version:           "0.1.0+local.test",
+		UpstreamURL:       upstreamURL,
+		AllowTestUpstream: true,
+		MaxRequestBytes:   DefaultMaxRequestBytes,
+		MaxResponseBytes:  DefaultMaxResponseBytes,
+		MaxConcurrency:    DefaultMaxConcurrency,
+		RequestTimeout:    5 * time.Second,
+		Logger:            logger,
+	}
+	for _, opt := range opts {
+		opt(&cfg)
+	}
+	p, err := New(cfg)
+	if err != nil {
+		t.Fatalf("New() error = %v", err)
+	}
+	return p, &logBuf
+}
+
+func TestNewRejectsArbitraryUpstreamWithoutTestFlag(t *testing.T) {
+	_, err := New(Config{UpstreamURL: "http://127.0.0.1:9999/v1/chat/completions"})
+	if err == nil {
+		t.Fatal("expected error for arbitrary upstream URL")
+	}
+}
+
+func TestHealthzAndExactRouting(t *testing.T) {
+	var upstreamCalls atomic.Int32
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		upstreamCalls.Add(1)
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer upstream.Close()
+
+	p, _ := newTestProxy(t, upstream.URL)
+	srv := httptest.NewServer(p.Handler())
+	defer srv.Close()
+
+	resp, err := http.Get(srv.URL + "/healthz")
+	if err != nil {
+		t.Fatalf("GET /healthz: %v", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("GET /healthz status = %d, want 200", resp.StatusCode)
+	}
+	var body map[string]any
+	if err := json.NewDecoder(resp.Body).Decode(&body); err != nil {
+		t.Fatalf("decode /healthz: %v", err)
+	}
+	if body["status"] != "ok" || body["version"] != "0.1.0+local.test" {
+		t.Fatalf("unexpected /healthz body: %#v", body)
+	}
+
+	for _, tc := range []struct {
+		method string
+		path   string
+		want   int
+	}{
+		{http.MethodPost, "/healthz", http.StatusMethodNotAllowed},
+		{http.MethodGet, "/v1/chat/completions", http.StatusMethodNotAllowed},
+		{http.MethodPost, "/v1/chat/completions/", http.StatusNotFound},
+		{http.MethodPost, "/v1/embeddings", http.StatusNotFound},
+		{http.MethodGet, "/v1/models", http.StatusNotFound},
+	} {
+		req, _ := http.NewRequest(tc.method, srv.URL+tc.path, nil)
+		r, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatalf("%s %s: %v", tc.method, tc.path, err)
+		}
+		r.Body.Close()
+		if r.StatusCode != tc.want {
+			t.Fatalf("%s %s status = %d, want %d", tc.method, tc.path, r.StatusCode, tc.want)
+		}
+	}
+
+	if got := upstreamCalls.Load(); got != 0 {
+		t.Fatalf("upstream calls = %d, want 0", got)
+	}
+}
+
+func TestAuthValidation(t *testing.T) {
+	var upstreamCalls atomic.Int32
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		upstreamCalls.Add(1)
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer upstream.Close()
+
+	p, _ := newTestProxy(t, upstream.URL)
+	srv := httptest.NewServer(p.Handler())
+	defer srv.Close()
+
+	badHeaders := []http.Header{
+		{},
+		{"Authorization": {"Basic dXNlcjpwYXNz"}},
+		{"Authorization": {"Bearer "}},
+		{"Authorization": {"Bearer bad token"}},
+		{"Authorization": {"Bearer a", "Bearer b"}},
+	}
+	for i, h := range badHeaders {
+		req, _ := http.NewRequest(http.MethodPost, srv.URL+"/v1/chat/completions", strings.NewReader(`{"model":"gpt-6-luna","messages":[{"role":"user","content":"hi"}]}`))
+		req.Header = h.Clone()
+		req.Header.Set("Content-Type", "application/json")
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatalf("case %d: %v", i, err)
+		}
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusUnauthorized {
+			t.Fatalf("case %d status = %d, want 401", i, resp.StatusCode)
+		}
+	}
+	if got := upstreamCalls.Load(); got != 0 {
+		t.Fatalf("upstream calls = %d, want 0", got)
+	}
+}
+
+func TestTransformAndHeaderHygiene(t *testing.T) {
+	var upstreamCalls atomic.Int32
+	var gotBody map[string]any
+	var gotHeaders http.Header
+
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		upstreamCalls.Add(1)
+		gotHeaders = r.Header.Clone()
+		raw, _ := io.ReadAll(r.Body)
+		_ = json.Unmarshal(raw, &gotBody)
+		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set("X-Request-Id", "req_123")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"id":"chatcmpl-1","choices":[{"finish_reason":"stop","message":{"role":"assistant","content":"ok"}}],"usage":{"prompt_tokens":10,"completion_tokens":2,"total_tokens":12}}`))
+	}))
+	defer upstream.Close()
+
+	p, logBuf := newTestProxy(t, upstream.URL)
+	srv := httptest.NewServer(p.Handler())
+	defer srv.Close()
+
+	payload := `{
+		"model": "gpt-6-luna",
+		"messages": [{"role": "user", "content": "SECRET_PROMPT_CONTENT"}],
+		"max_tokens": 2048,
+		"temperature": 0,
+		"stop": ["</s>", "<|user|>"],
+		"stream": false,
+		"user": "isolated-user",
+		"arbitrary_custom_key": "keep-me"
+	}`
+	req, _ := http.NewRequest(http.MethodPost, srv.URL+"/v1/chat/completions", strings.NewReader(payload))
+	req.Header.Set("Authorization", "Bearer sk-secret-sentinel-key")
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("X-Forwarded-For", "198.51.100.1")
+	req.Header.Set("Forwarded", "for=198.51.100.1")
+	req.Header.Set("X-Real-IP", "198.51.100.1")
+	req.Header.Set("Via", "1.1 spoof")
+	req.Header.Set("Connection", "X-Hop-Secret")
+	req.Header.Set("X-Hop-Secret", "drop-me")
+
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("request failed: %v", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("status = %d, want 200", resp.StatusCode)
+	}
+	if resp.Header.Get("X-Request-Id") != "req_123" {
+		t.Fatalf("X-Request-Id = %q, want req_123", resp.Header.Get("X-Request-Id"))
+	}
+	if upstreamCalls.Load() != 1 {
+		t.Fatalf("upstream calls = %d, want 1", upstreamCalls.Load())
+	}
+
+	// Verify transformation.
+	if _, exists := gotBody["max_tokens"]; exists {
+		t.Fatal("max_tokens was not removed")
+	}
+	if gotBody["max_completion_tokens"] != float64(2048) {
+		t.Fatalf("max_completion_tokens = %v, want 2048", gotBody["max_completion_tokens"])
+	}
+	if _, exists := gotBody["temperature"]; exists {
+		t.Fatal("temperature was not dropped")
+	}
+	if _, exists := gotBody["stop"]; exists {
+		t.Fatal("stop was not dropped")
+	}
+	if _, exists := gotBody["response_format"]; exists {
+		t.Fatal("response_format must not be injected")
+	}
+	if gotBody["arbitrary_custom_key"] != "keep-me" {
+		t.Fatalf("unrelated field altered: %v", gotBody["arbitrary_custom_key"])
+	}
+
+	// Verify header hygiene.
+	if gotHeaders.Get("Authorization") != "Bearer sk-secret-sentinel-key" {
+		t.Fatalf("Authorization not forwarded")
+	}
+	for _, forbidden := range []string{"X-Forwarded-For", "Forwarded", "X-Real-IP", "Via", "X-Hop-Secret"} {
+		if gotHeaders.Get(forbidden) != "" {
+			t.Fatalf("forbidden header %s was forwarded", forbidden)
+		}
+	}
+
+	// Verify log hygiene.
+	logs := logBuf.String()
+	for _, secret := range []string{"SECRET_PROMPT_CONTENT", "sk-secret-sentinel-key", "arbitrary_custom_key", "keep-me"} {
+		if strings.Contains(logs, secret) {
+			t.Fatalf("log leaked sensitive value %q: %s", secret, logs)
+		}
+	}
+	for _, want := range []string{`"status":200`, `"model":"gpt-6-luna"`, `"max_tokens->max_completion_tokens,drop_temperature,drop_stop"`, `"prompt_tokens":10`, `"completion_tokens":2`, `"total_tokens":12`, `"finish_reason":"stop"`} {
+		if !strings.Contains(logs, want) {
+			t.Fatalf("log missing expected metadata %s: %s", want, logs)
+		}
+	}
+}
+
+func TestValidationRejections(t *testing.T) {
+	var upstreamCalls atomic.Int32
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		upstreamCalls.Add(1)
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer upstream.Close()
+
+	p, _ := newTestProxy(t, upstream.URL)
+	srv := httptest.NewServer(p.Handler())
+	defer srv.Close()
+
+	cases := []struct {
+		name string
+		body string
+	}{
+		{"empty", ``},
+		{"malformed", `{"model":"gpt-6-luna"`},
+		{"trailing", `{"model":"gpt-6-luna"}{}`},
+		{"non_object", `["gpt-6-luna"]`},
+		{"duplicate_top_key", `{"model":"gpt-6-luna","model":"gpt-6-luna"}`},
+		{"duplicate_nested_key", `{"model":"gpt-6-luna","messages":[{"role":"user","role":"assistant","content":"hi"}]}`},
+		{"model_not_allowed", `{"model":"gpt-4o","messages":[{"role":"user","content":"hi"}]}`},
+		{"model_non_string", `{"model":123,"messages":[]}`},
+		{"both_max_keys", `{"model":"gpt-6-luna","max_tokens":10,"max_completion_tokens":10}`},
+		{"max_tokens_zero", `{"model":"gpt-6-luna","max_tokens":0}`},
+		{"max_tokens_negative", `{"model":"gpt-6-luna","max_tokens":-5}`},
+		{"max_tokens_float", `{"model":"gpt-6-luna","max_tokens":10.5}`},
+		{"max_tokens_string", `{"model":"gpt-6-luna","max_tokens":"10"}`},
+		{"max_completion_invalid", `{"model":"gpt-6-luna","max_completion_tokens":0}`},
+		{"stream_true", `{"model":"gpt-6-luna","stream":true}`},
+		{"stream_string", `{"model":"gpt-6-luna","stream":"false"}`},
+	}
+
+	for _, tc := range cases {
+		req, _ := http.NewRequest(http.MethodPost, srv.URL+"/v1/chat/completions", strings.NewReader(tc.body))
+		req.Header.Set("Authorization", "Bearer test-key")
+		req.Header.Set("Content-Type", "application/json")
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatalf("%s: %v", tc.name, err)
+		}
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusBadRequest {
+			t.Fatalf("%s status = %d, want 400", tc.name, resp.StatusCode)
+		}
+	}
+
+	if got := upstreamCalls.Load(); got != 0 {
+		t.Fatalf("upstream calls = %d, want 0", got)
+	}
+}
+
+func TestBodySizeBounds(t *testing.T) {
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"data":"` + strings.Repeat("a", 2048) + `"}`))
+	}))
+	defer upstream.Close()
+
+	p, _ := newTestProxy(t, upstream.URL, func(c *Config) {
+		c.MaxRequestBytes = 256
+		c.MaxResponseBytes = 512
+	})
+	srv := httptest.NewServer(p.Handler())
+	defer srv.Close()
+
+	// Oversized request -> 413
+	bigReq := `{"model":"gpt-6-luna","messages":[{"role":"user","content":"` + strings.Repeat("x", 512) + `"}]}`
+	req, _ := http.NewRequest(http.MethodPost, srv.URL+"/v1/chat/completions", strings.NewReader(bigReq))
+	req.Header.Set("Authorization", "Bearer test-key")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("oversized req: %v", err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusRequestEntityTooLarge {
+		t.Fatalf("oversized req status = %d, want 413", resp.StatusCode)
+	}
+
+	// Oversized response -> 502
+	smallReq := `{"model":"gpt-6-luna","messages":[{"role":"user","content":"hi"}]}`
+	req2, _ := http.NewRequest(http.MethodPost, srv.URL+"/v1/chat/completions", strings.NewReader(smallReq))
+	req2.Header.Set("Authorization", "Bearer test-key")
+	resp2, err := http.DefaultClient.Do(req2)
+	if err != nil {
+		t.Fatalf("oversized resp: %v", err)
+	}
+	resp2.Body.Close()
+	if resp2.StatusCode != http.StatusBadGateway {
+		t.Fatalf("oversized resp status = %d, want 502", resp2.StatusCode)
+	}
+}
+
+func TestNoRetriesNoRedirectsAndStatusForwarding(t *testing.T) {
+	var upstreamCalls atomic.Int32
+	var mode atomic.Int32
+
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		upstreamCalls.Add(1)
+		if mode.Load() == 1 {
+			w.Header().Set("Location", "https://evil.example/steal")
+			w.WriteHeader(http.StatusFound)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set("Retry-After", "7")
+		w.WriteHeader(http.StatusTooManyRequests)
+		_, _ = w.Write([]byte(`{"error":{"type":"rate_limit_error","code":"rate_limit_exceeded","message":"slow down"}}`))
+	}))
+	defer upstream.Close()
+
+	p, _ := newTestProxy(t, upstream.URL)
+	srv := httptest.NewServer(p.Handler())
+	defer srv.Close()
+
+	body := `{"model":"gpt-6-luna","messages":[{"role":"user","content":"hi"}]}`
+
+	// 429 forwarded once, zero retries
+	req1, _ := http.NewRequest(http.MethodPost, srv.URL+"/v1/chat/completions", strings.NewReader(body))
+	req1.Header.Set("Authorization", "Bearer test-key")
+	resp1, err := http.DefaultClient.Do(req1)
+	if err != nil {
+		t.Fatalf("429 req: %v", err)
+	}
+	resp1.Body.Close()
+	if resp1.StatusCode != http.StatusTooManyRequests {
+		t.Fatalf("status = %d, want 429", resp1.StatusCode)
+	}
+	if resp1.Header.Get("Retry-After") != "7" {
+		t.Fatalf("Retry-After = %q, want 7", resp1.Header.Get("Retry-After"))
+	}
+	if upstreamCalls.Load() != 1 {
+		t.Fatalf("upstream calls = %d, want 1 (no retries)", upstreamCalls.Load())
+	}
+
+	// 302 not followed, Location stripped
+	mode.Store(1)
+	clientNoRedirect := &http.Client{
+		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+	}
+	req2, _ := http.NewRequest(http.MethodPost, srv.URL+"/v1/chat/completions", strings.NewReader(body))
+	req2.Header.Set("Authorization", "Bearer test-key")
+	resp2, err := clientNoRedirect.Do(req2)
+	if err != nil {
+		t.Fatalf("302 req: %v", err)
+	}
+	resp2.Body.Close()
+	if resp2.StatusCode != http.StatusFound {
+		t.Fatalf("status = %d, want 302", resp2.StatusCode)
+	}
+	if resp2.Header.Get("Location") != "" {
+		t.Fatalf("Location header leaked: %q", resp2.Header.Get("Location"))
+	}
+	if upstreamCalls.Load() != 2 {
+		t.Fatalf("upstream calls = %d, want 2", upstreamCalls.Load())
+	}
+}
+
+func TestTimeoutCancellationAndConcurrencyBound(t *testing.T) {
+	var inFlight atomic.Int32
+	var maxSeen atomic.Int32
+	var upstreamCanceled atomic.Int32
+	var notifyStarted atomic.Bool
+	upstreamStarted := make(chan struct{}, 1)
+
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.Copy(io.Discard, r.Body)
+		if notifyStarted.Load() {
+			select {
+			case upstreamStarted <- struct{}{}:
+			default:
+			}
+		}
+		cur := inFlight.Add(1)
+		for {
+			prev := maxSeen.Load()
+			if cur <= prev || maxSeen.CompareAndSwap(prev, cur) {
+				break
+			}
+		}
+		defer inFlight.Add(-1)
+
+		select {
+		case <-time.After(120 * time.Millisecond):
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{"choices":[{"finish_reason":"stop","message":{"content":"ok"}}]}`))
+		case <-r.Context().Done():
+			upstreamCanceled.Add(1)
+		}
+	}))
+	defer upstream.Close()
+
+	// Concurrency bound = 4 with 6 concurrent requests
+	p, _ := newTestProxy(t, upstream.URL, func(c *Config) {
+		c.MaxConcurrency = 4
+		c.RequestTimeout = 2 * time.Second
+	})
+	srv := httptest.NewServer(p.Handler())
+	defer srv.Close()
+
+	body := `{"model":"gpt-6-luna","messages":[{"role":"user","content":"hi"}]}`
+	errCh := make(chan int, 6)
+	for i := 0; i < 6; i++ {
+		go func() {
+			req, _ := http.NewRequest(http.MethodPost, srv.URL+"/v1/chat/completions", strings.NewReader(body))
+			req.Header.Set("Authorization", "Bearer test-key")
+			resp, err := http.DefaultClient.Do(req)
+			if err != nil {
+				errCh <- 0
+				return
+			}
+			resp.Body.Close()
+			errCh <- resp.StatusCode
+		}()
+	}
+	for i := 0; i < 6; i++ {
+		if code := <-errCh; code != http.StatusOK {
+			t.Fatalf("concurrent status = %d, want 200", code)
+		}
+	}
+	if maxSeen.Load() > 4 {
+		t.Fatalf("max concurrent upstream requests = %d, want <= 4", maxSeen.Load())
+	}
+
+	// Timeout -> 504
+	pTimeout, _ := newTestProxy(t, upstream.URL, func(c *Config) {
+		c.RequestTimeout = 30 * time.Millisecond
+	})
+	srvTimeout := httptest.NewServer(pTimeout.Handler())
+	defer srvTimeout.Close()
+
+	reqT, _ := http.NewRequest(http.MethodPost, srvTimeout.URL+"/v1/chat/completions", strings.NewReader(body))
+	reqT.Header.Set("Authorization", "Bearer test-key")
+	respT, err := http.DefaultClient.Do(reqT)
+	if err != nil {
+		t.Fatalf("timeout req: %v", err)
+	}
+	respT.Body.Close()
+	if respT.StatusCode != http.StatusGatewayTimeout {
+		t.Fatalf("timeout status = %d, want 504", respT.StatusCode)
+	}
+
+	// Client cancellation propagates to upstream
+	upstreamCanceled.Store(0)
+	notifyStarted.Store(true)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	reqC := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(body)).WithContext(ctx)
+	reqC.Header.Set("Authorization", "Bearer test-key")
+	reqC.Header.Set("Content-Type", "application/json")
+	rec := httptest.NewRecorder()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		p.Handler().ServeHTTP(rec, reqC)
+	}()
+	select {
+	case <-upstreamStarted:
+		cancel()
+	case <-time.After(2 * time.Second):
+		t.Fatal("upstream did not receive request in time")
+	}
+	<-done
+	deadline := time.Now().Add(500 * time.Millisecond)
+	for time.Now().Before(deadline) && upstreamCanceled.Load() == 0 {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if upstreamCanceled.Load() == 0 {
+		t.Fatal("expected upstream request context to be canceled")
+	}
+}

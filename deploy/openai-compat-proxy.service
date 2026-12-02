@@ -1,0 +1,13 @@
+[Unit]
+Description=OpenAI API Compatibility Proxy for Mnemosyne (127.0.0.1:8798)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=/data/mnemosyne-mcp-bridge/main/bin/openai-compat-proxy --listen 127.0.0.1:8798 --request-timeout 60s --max-concurrency 4
+Restart=always
+RestartSec=3
+
+[Install]
+WantedBy=default.target

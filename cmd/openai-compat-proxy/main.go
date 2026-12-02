@@ -1,0 +1,132 @@
+// Command openai-compat-proxy is a bounded, loopback-only OpenAI Chat Completions
+// compatibility proxy for legacy clients such as Mnemosyne 4.0.0.
+package main
+
+import (
+	"context"
+	"errors"
+	"flag"
+	"fmt"
+	"log/slog"
+	"net"
+	"net/http"
+	"os"
+	"os/signal"
+	"runtime/debug"
+	"syscall"
+	"time"
+
+	"github.com/TakashiSasaki/mnemosyne-mcp-bridge/internal/compatproxy"
+)
+
+// The Makefile supplies these when Go's automatic VCS stamping is unavailable
+// (for example in some shared-bare worktree layouts).
+var sourceRevision, sourceModified string
+
+func buildVersion() string {
+	version := "0.1.0"
+	revision, dirty := sourceRevision, sourceModified == "true"
+	if info, ok := debug.ReadBuildInfo(); ok {
+		for _, setting := range info.Settings {
+			switch setting.Key {
+			case "vcs.revision":
+				revision = setting.Value
+			case "vcs.modified":
+				dirty = setting.Value == "true"
+			}
+		}
+	}
+	if revision != "" {
+		version += "+local." + revision[:min(12, len(revision))]
+		if dirty {
+			version += ".dirty"
+		}
+	}
+	return version
+}
+
+func main() {
+	if err := run(); err != nil {
+		slog.Error("openai-compat-proxy stopped", "error", err)
+		os.Exit(1)
+	}
+}
+
+func run() error {
+	listen := flag.String("listen", compatproxy.DefaultListenAddr, "literal loopback IP:port listen address")
+	timeout := flag.Duration("request-timeout", compatproxy.DefaultRequestTimeout, "maximum upstream request duration")
+	maxConc := flag.Int("max-concurrency", compatproxy.DefaultMaxConcurrency, "maximum concurrent upstream requests")
+	showVersion := flag.Bool("version", false, "print version and Git build identity")
+	flag.Parse()
+
+	if *showVersion {
+		fmt.Println("openai-compat-proxy " + buildVersion())
+		return nil
+	}
+
+	host, _, err := net.SplitHostPort(*listen)
+	ip := net.ParseIP(host)
+	if err != nil || ip == nil || !ip.IsLoopback() {
+		return errors.New("listen address must use a literal loopback IP and port")
+	}
+	if *timeout <= 0 {
+		return errors.New("request-timeout must be positive")
+	}
+	if *maxConc <= 0 {
+		return errors.New("max-concurrency must be positive")
+	}
+
+	p, err := compatproxy.New(compatproxy.Config{
+		Version:          buildVersion(),
+		UpstreamURL:      compatproxy.DefaultUpstreamURL,
+		MaxRequestBytes:  compatproxy.DefaultMaxRequestBytes,
+		MaxResponseBytes: compatproxy.DefaultMaxResponseBytes,
+		MaxConcurrency:   *maxConc,
+		RequestTimeout:   *timeout,
+		Logger:           slog.Default(),
+	})
+	if err != nil {
+		return err
+	}
+
+	listener, err := net.Listen("tcp", *listen)
+	if err != nil {
+		return err
+	}
+
+	server := &http.Server{
+		Handler:           p.Handler(),
+		ReadHeaderTimeout: 5 * time.Second,
+		ReadTimeout:       15 * time.Second,
+		WriteTimeout:      *timeout + 10*time.Second,
+		IdleTimeout:       60 * time.Second,
+	}
+
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
+	serveErr := make(chan error, 1)
+	go func() { serveErr <- server.Serve(listener) }()
+
+	slog.Info("openai-compat-proxy ready",
+		"version", buildVersion(),
+		"listen", listener.Addr().String(),
+		"upstream_url", compatproxy.DefaultUpstreamURL,
+	)
+
+	var result error
+	select {
+	case <-ctx.Done():
+	case err := <-serveErr:
+		if !errors.Is(err, http.ErrServerClosed) {
+			result = err
+		}
+	}
+
+	shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if err := server.Shutdown(shutdownCtx); err != nil && result == nil {
+		result = err
+	}
+	return result
+}
