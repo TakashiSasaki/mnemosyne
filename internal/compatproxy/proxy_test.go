@@ -915,3 +915,70 @@ func TestNoRetryOnHTTP2OrDroppedIdleConnection(t *testing.T) {
 		t.Fatalf("upstream calls = %d, want 2 (must not retry dropped POST)", upstreamCalls.Load())
 	}
 }
+
+func TestSemaphoreQueueTimeout(t *testing.T) {
+	var upstreamCalls atomic.Int32
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		upstreamCalls.Add(1)
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer upstream.Close()
+
+	p, logBuf := newTestProxy(t, upstream.URL, func(c *Config) {
+		c.MaxConcurrency = 1
+		c.MaxQueue = 1
+		c.RequestTimeout = 60 * time.Millisecond
+	})
+	srv := httptest.NewServer(p.Handler())
+	defer srv.Close()
+
+	// Occupy the single concurrency slot beyond RequestTimeout so the queued
+	// request hits context.DeadlineExceeded on p.sem rather than client cancel.
+	p.sem <- struct{}{}
+	defer func() { <-p.sem }()
+
+	body := `{"model":"gpt-6-luna","messages":[{"role":"user","content":"hi"}]}`
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, srv.URL+"/v1/chat/completions", strings.NewReader(body))
+	if err != nil {
+		t.Fatalf("new request: %v", err)
+	}
+	req.Header.Set("Authorization", "Bearer test-key")
+
+	resp, err := (&http.Client{Timeout: 2 * time.Second}).Do(req)
+	if err != nil {
+		t.Fatalf("req2 failed: %v", err)
+	}
+	defer resp.Body.Close()
+
+	respBody, err := io.ReadAll(resp.Body)
+	if err != nil {
+		t.Fatalf("read resp2 body: %v", err)
+	}
+
+	if resp.StatusCode != http.StatusServiceUnavailable {
+		t.Fatalf("status = %d, want 503 (body: %s)", resp.StatusCode, respBody)
+	}
+
+	var errResp struct {
+		Error struct {
+			Type    string `json:"type"`
+			Code    string `json:"code"`
+			Message string `json:"message"`
+		} `json:"error"`
+	}
+	if err := json.Unmarshal(respBody, &errResp); err != nil {
+		t.Fatalf("unmarshal error body %q: %v", respBody, err)
+	}
+	if errResp.Error.Type != "server_error" || errResp.Error.Code != "server_busy" || errResp.Error.Message != "proxy concurrency wait timed out" {
+		t.Fatalf("unexpected error payload: %+v", errResp.Error)
+	}
+	if !strings.Contains(logBuf.String(), `"outcome":"queue_timeout"`) {
+		t.Fatalf("expected outcome=queue_timeout in log, got %s", logBuf.String())
+	}
+	if upstreamCalls.Load() != 0 {
+		t.Fatalf("upstream calls = %d, want 0 (timed-out queued request must not POST upstream)", upstreamCalls.Load())
+	}
+}
