@@ -563,6 +563,26 @@ def scoped_extract_cache():
         _SCOPED_EXTRACT_CACHE.store = prev
 
 
+def _get_or_set_scoped_extract(
+    scope: dict, text: str
+) -> Tuple[List[str], List[Tuple[str, str, str]]]:
+    """Return cached scoped extraction output or run _extract_facts_impl once."""
+    cached = scope.get(text)
+    if cached is not None:
+        return cached
+    try:
+        result = _extract_facts_impl(text)
+    except Exception:
+        # Cache an empty sentinel for the remainder of this scoped pass so a
+        # second accessor (e.g. extract_triples_for_beam after
+        # extract_facts_safe) does not re-run _extract_facts_impl or duplicate
+        # failure diagnostics, while preserving the original exception here.
+        scope[text] = ([], [])
+        raise
+    scope[text] = result
+    return result
+
+
 def extract_facts(text: str) -> List[str]:
     """
     Extract structured fact strings from raw text using LLM.
@@ -573,12 +593,7 @@ def extract_facts(text: str) -> List[str]:
     """
     scope = getattr(_SCOPED_EXTRACT_CACHE, "store", None)
     if scope is not None:
-        cached = scope.get(text)
-        if cached is not None:
-            return cached[0]
-        result = _extract_facts_impl(text)
-        scope[text] = result
-        return result[0]
+        return _get_or_set_scoped_extract(scope, text)[0]
     facts, _kg_triples = _extract_facts_impl(text)
     return facts
 
@@ -600,12 +615,7 @@ def extract_facts_with_triples(
     """
     scope = getattr(_SCOPED_EXTRACT_CACHE, "store", None)
     if scope is not None:
-        cached = scope.get(text)
-        if cached is not None:
-            return cached
-        result = _extract_facts_impl(text)
-        scope[text] = result
-        return result
+        return _get_or_set_scoped_extract(scope, text)
     cached = _EXTRACT_CACHE.get(text)
     if cached is not None:
         return cached

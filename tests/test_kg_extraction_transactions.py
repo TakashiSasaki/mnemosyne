@@ -218,8 +218,218 @@ def test_remember_extract_handles_impl_exception_gracefully(monkeypatch, tmp_pat
 
     with patch.object(
         ext_mod, "_extract_facts_impl", side_effect=RuntimeError("boom")
-    ):
+    ) as mock_impl:
         mem_id = mem.remember("Fallback memory content.", extract=True)
 
     assert mem_id
+    assert mock_impl.call_count == 1
     assert TripleStore(db_path=db_path).query() == []
+
+
+def test_store_kg_triples_rollback_on_partial_failure_mnemosyne_and_beam(
+    monkeypatch, tmp_path, caplog
+):
+    """If a later triple in _store_kg_triples fails INSERT (e.g. object=None),
+    prior UPDATE (valid_until) and prior INSERTs in that batch must roll back
+    for both Mnemosyne.remember and bare BeamMemory.remember.
+    """
+    _isolate_env(monkeypatch, tmp_path)
+    ext_mod._EXTRACT_CACHE._store.clear()
+
+    for label, cls, db_name in [
+        ("mnemosyne", Mnemosyne, "facade_partial_fail.db"),
+        ("beam", BeamMemory, "beam_partial_fail.db"),
+    ]:
+        db_path = tmp_path / db_name
+        TripleStore(db_path=db_path).add(
+            "User", "lives_in", "London", valid_from="2026-01-01", source="seed"
+        )
+
+        failing_triples = [
+            ("User", "works_on", "Project Alpha"),
+            ("User", "lives_in", None),
+        ]
+        with caplog.at_level(logging.DEBUG, logger="mnemosyne.core.beam"):
+            with patch.object(
+                ext_mod,
+                "_extract_facts_impl",
+                return_value=(["User lives in London"], failing_triples),
+            ):
+                store = cls(db_path=db_path, session_id=f"sess-{label}")
+                mem_id = store.remember(
+                    "I work on Project Alpha and live somewhere.",
+                    extract=True,
+                )
+
+        assert mem_id
+        conn = store.conn
+        assert not conn.in_transaction
+        assert not conn._defer_commit
+
+        active = TripleStore(db_path=db_path).query()
+        active_spo = {(t["subject"], t["predicate"], t["object"]) for t in active}
+        assert active_spo == {("User", "lives_in", "London")}
+        assert active[0]["valid_until"] is None
+
+    assert "database is locked" not in caplog.text
+    assert "SQLITE_BUSY" not in caplog.text
+
+
+def test_store_kg_triples_multi_triple_supersede_success(monkeypatch, tmp_path):
+    """Successful multi-triple batch supersedes prior (subject, predicate) and
+    commits all new triples for both BeamMemory.remember and Mnemosyne.remember.
+    """
+    _isolate_env(monkeypatch, tmp_path)
+    ext_mod._EXTRACT_CACHE._store.clear()
+
+    for label, cls, db_name in [
+        ("mnemosyne", Mnemosyne, "facade_multi_ok.db"),
+        ("beam", BeamMemory, "beam_multi_ok.db"),
+    ]:
+        db_path = tmp_path / db_name
+        TripleStore(db_path=db_path).add(
+            "User", "lives_in", "London", valid_from="2026-01-01", source="seed"
+        )
+
+        new_triples = [
+            ("User", "lives_in", "Tokyo"),
+            ("User", "works_on", "Project Alpha"),
+        ]
+        with patch.object(
+            ext_mod,
+            "_extract_facts_impl",
+            return_value=(["User moved to Tokyo"], new_triples),
+        ):
+            store = cls(db_path=db_path, session_id=f"sess-ok-{label}")
+            store.remember("I moved to Tokyo and work on Project Alpha.", extract=True)
+
+        active = TripleStore(db_path=db_path).query()
+        active_spo = {(t["subject"], t["predicate"], t["object"]) for t in active}
+        assert active_spo == set(new_triples)
+
+        hist = TripleStore(db_path=db_path).query(
+            subject="User", predicate="lives_in", as_of="2026-01-02"
+        )
+        assert len(hist) == 1
+        assert hist[0]["object"] == "London"
+        assert hist[0]["valid_until"] is not None
+
+
+def test_store_kg_triples_preserves_caller_transaction_state_on_failure(
+    monkeypatch, tmp_path
+):
+    """When called inside an active caller transaction, a failing
+    _store_kg_triples batch must roll back only its savepoint and preserve
+    the caller's open transaction and prior writes.
+    """
+    from mnemosyne.core.beam import _store_kg_triples
+
+    _isolate_env(monkeypatch, tmp_path)
+    db_path = tmp_path / "caller_txn.db"
+    TripleStore(db_path=db_path).add(
+        "User", "lives_in", "London", valid_from="2026-01-01", source="seed"
+    )
+    mem = Mnemosyne(db_path=db_path, session_id="sess-caller")
+
+    with _deferred_commits(mem.conn, immediate=True):
+        mem.remember("Caller prior memory", extract=False)
+        assert mem.conn.in_transaction is True
+        assert mem.conn._defer_commit is True
+
+        written = _store_kg_triples(
+            mem.beam,
+            [("User", "works_on", "Project Alpha"), ("User", "lives_in", None)],
+            source="llm_extraction",
+        )
+        assert written == 0
+        assert mem.conn.in_transaction is True
+        assert mem.conn._defer_commit is True
+
+    assert mem.conn.in_transaction is False
+    assert mem.conn._defer_commit is False
+    active = TripleStore(db_path=db_path).query()
+    assert {(t["subject"], t["predicate"], t["object"]) for t in active} == {
+        ("User", "lives_in", "London")
+    }
+    rows = mem.beam.conn.execute(
+        "SELECT content FROM working_memory WHERE session_id = ?",
+        ("sess-caller",),
+    ).fetchall()
+    assert [r[0] for r in rows] == ["Caller prior memory"]
+
+
+def test_scoped_extract_cache_caches_error_within_call_and_retries_next_remember(
+    monkeypatch, tmp_path
+):
+    """On _extract_facts_impl failure inside remember(extract=True),
+    extract_facts_safe catches it and extract_triples_for_beam must not
+    re-invoke _extract_facts_impl (call_count == 1). The next independent
+    remember() must retry.
+    """
+    _isolate_env(monkeypatch, tmp_path)
+    ext_mod._EXTRACT_CACHE._store.clear()
+
+    calls = 0
+
+    def flaky_impl(text):
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            raise RuntimeError("transient llm outage")
+        return (["User likes Rust"], [("User", "likes", "Rust")])
+
+    db_path = tmp_path / "retry_after_err.db"
+    mem = Mnemosyne(db_path=db_path, session_id="sess-retry")
+
+    with patch.object(ext_mod, "_extract_facts_impl", side_effect=flaky_impl):
+        mem.remember("I like Rust.", extract=True)
+        assert calls == 1
+        assert TripleStore(db_path=db_path).query() == []
+
+        mem.remember("I like Rust.", extract=True)
+        assert calls == 2
+        active = TripleStore(db_path=db_path).query()
+        assert {(t["subject"], t["predicate"], t["object"]) for t in active} == {
+            ("User", "likes", "Rust")
+        }
+
+
+def test_scoped_extract_cache_nested_and_thread_local_isolation():
+    """Nested scoped_extract_cache shares the same-call error sentinel, while
+    another thread's scoped_extract_cache remains isolated.
+    """
+    import threading
+
+    ext_mod._EXTRACT_CACHE._store.clear()
+    calls_by_thread = {}
+    barrier = threading.Barrier(2)
+    thread_b_result = []
+
+    def impl(text):
+        tid = threading.get_ident()
+        calls_by_thread[tid] = calls_by_thread.get(tid, 0) + 1
+        if tid == main_tid:
+            raise RuntimeError("main thread boom")
+        return (["Fact B"], [("B", "has", "fact")])
+
+    main_tid = threading.get_ident()
+
+    def worker():
+        barrier.wait(timeout=5)
+        with ext_mod.scoped_extract_cache():
+            thread_b_result.append(ext_mod.extract_triples_for_beam("shared text"))
+
+    t = threading.Thread(target=worker)
+    t.start()
+
+    with patch.object(ext_mod, "_extract_facts_impl", side_effect=impl):
+        with ext_mod.scoped_extract_cache():
+            assert ext_mod.extract_facts_safe("shared text") == []
+            with ext_mod.scoped_extract_cache():
+                assert ext_mod.extract_triples_for_beam("shared text") == []
+            barrier.wait(timeout=5)
+            t.join(timeout=5)
+
+    assert calls_by_thread[main_tid] == 1
+    assert len(calls_by_thread) == 2
+    assert thread_b_result == [[("B", "has", "fact")]]

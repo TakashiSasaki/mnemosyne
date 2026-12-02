@@ -3187,20 +3187,21 @@ def _store_kg_triples(beam: "BeamMemory", triples, source: str = "") -> int:
     try:
         from mnemosyne.core.triples import TripleStore
 
-        kg = TripleStore(db_path=beam.db_path, conn=beam.conn)
         valid_from = datetime.now().isoformat()[:10]
-        for subject, predicate, obj in triples:
-            kg.add(
-                subject,
-                predicate,
-                obj,
-                valid_from=valid_from,
-                source=source or "llm_extraction",
-            )
-            written += 1
+        with _deferred_commits(beam.conn, immediate=True):
+            kg = TripleStore(db_path=beam.db_path, conn=beam.conn)
+            for subject, predicate, obj in triples:
+                kg.add(
+                    subject,
+                    predicate,
+                    obj,
+                    valid_from=valid_from,
+                    source=source or "llm_extraction",
+                )
+                written += 1
     except Exception as exc:
-        logger.debug("_store_kg_triples: non-fatal failure (%s written): %s",
-                     written, exc)
+        written = 0
+        logger.debug("_store_kg_triples: non-fatal failure: %s", exc)
     return written
 
 
