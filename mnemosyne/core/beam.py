@@ -2530,6 +2530,8 @@ def _deferred_commits(
     releases on success and rolls back only its own writes on failure.  In
     particular, neither path may commit or roll back the caller's marker rows.
     """
+    if max_attempts < 1:
+        raise ValueError("max_attempts must be >= 1")
     if not isinstance(conn, _BeamConnection):
         # Raw sqlite connections cannot suppress C-level commit calls. Retain
         # the established compatibility behavior for legacy/manual callers.

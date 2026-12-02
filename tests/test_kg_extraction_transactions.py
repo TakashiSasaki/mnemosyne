@@ -598,3 +598,116 @@ def test_scoped_extract_cache_direct_call_reraises_and_wrapper_logs_once():
 
     wrapper_failures_after = diag.snapshot()["by_tier"]["wrapper"]["failures"]
     assert wrapper_failures_after - wrapper_failures_before == 1
+
+
+def test_safe_wrappers_handle_unhashable_inputs_without_raising(monkeypatch):
+    """extract_facts_safe and extract_triples_for_beam must return [] without
+    raising TypeError for unhashable list/dict inputs in both scoped and
+    unscoped contexts, without cache leakage, while direct extract_facts
+    preserves its existing failure semantics.
+    """
+    import pytest
+    from mnemosyne.extraction.diagnostics import get_diagnostics
+
+    ext_mod._EXTRACT_CACHE._store.clear()
+    diag = get_diagnostics()
+    calls = 0
+
+    def fail_on_non_str(text):
+        nonlocal calls
+        calls += 1
+        if not isinstance(text, str):
+            raise AttributeError("non-str input")
+        raise RuntimeError("str failure")
+
+    with patch.object(ext_mod, "_extract_facts_impl", side_effect=fail_on_non_str):
+        for bad_input in (["unhashable", "list"], {"unhashable": "dict"}):
+            # Unscoped safe wrappers must never raise and must not pollute cache.
+            assert ext_mod.extract_facts_safe(bad_input) == []
+            assert ext_mod.extract_triples_for_beam(bad_input) == []
+            assert len(ext_mod._EXTRACT_CACHE._store) == 0
+
+            # Direct extract_facts preserves existing failure outside scope.
+            with pytest.raises(AttributeError, match="non-str input"):
+                ext_mod.extract_facts(bad_input)
+
+            # Scoped safe wrappers must never raise TypeError from scope.get(text).
+            with ext_mod.scoped_extract_cache():
+                assert ext_mod.extract_facts_safe(bad_input) == []
+                assert ext_mod.extract_triples_for_beam(bad_input) == []
+                assert ext_mod._SCOPED_EXTRACT_CACHE.store == {}
+                # Direct extract_facts inside scope still raises TypeError on unhashable.
+                with pytest.raises(TypeError):
+                    ext_mod.extract_facts(bad_input)
+            assert getattr(ext_mod._SCOPED_EXTRACT_CACHE, "store", None) is None
+
+        # Normal str in scoped cache: single _extract_facts_impl call, single
+        # wrapper diagnostic, and a different exception is not suppressed.
+        calls_before = calls
+        failures_before = diag.snapshot()["by_tier"]["wrapper"]["failures"]
+        with ext_mod.scoped_extract_cache():
+            assert ext_mod.extract_facts_safe("normal str") == []
+            assert ext_mod.extract_triples_for_beam("normal str") == []
+            assert calls - calls_before == 1
+            ext_mod._record_wrapper_failure_once(
+                "normal str",
+                ValueError("distinct exception"),
+                "test_caller",
+                "test_label",
+            )
+        failures_after = diag.snapshot()["by_tier"]["wrapper"]["failures"]
+        assert failures_after - failures_before == 2
+
+
+def test_deferred_commits_validates_max_attempts_preserving_state(
+    monkeypatch, tmp_path
+):
+    """_deferred_commits must reject max_attempts < 1 with ValueError before
+    mutating conn._defer_commit or caller-owned transaction state, while
+    valid max_attempts >= 1 continues to work.
+    """
+    import pytest
+
+    _isolate_env(monkeypatch, tmp_path)
+    db_path = tmp_path / "max_attempts.db"
+    beam = BeamMemory(db_path=db_path, session_id="sess-max-attempts")
+    conn = beam.conn
+
+    # 1. Fresh connection (no active transaction): 0 and -1 raise ValueError
+    #    and preserve _defer_commit=False, in_transaction=False.
+    for bad_max in (0, -1):
+        assert conn.in_transaction is False
+        assert conn._defer_commit is False
+        with pytest.raises(ValueError, match="max_attempts must be >= 1"):
+            with _deferred_commits(conn, immediate=True, max_attempts=bad_max):
+                pass  # pragma: no cover
+        assert conn.in_transaction is False
+        assert conn._defer_commit is False
+
+    # 2. Caller-owned transaction: 0 and -1 raise ValueError and preserve
+    #    in_transaction=True, _defer_commit, and caller's uncommitted writes.
+    conn.execute("CREATE TABLE IF NOT EXISTS caller_markers (id INTEGER PRIMARY KEY)")
+    conn._real_commit()
+    conn.execute("BEGIN")
+    conn.execute("INSERT INTO caller_markers (id) VALUES (42)")
+    assert conn.in_transaction is True
+    for bad_max in (0, -1):
+        with pytest.raises(ValueError, match="max_attempts must be >= 1"):
+            with _deferred_commits(conn, immediate=True, max_attempts=bad_max):
+                pass  # pragma: no cover
+        assert conn.in_transaction is True
+        assert conn._defer_commit is False
+    conn._real_commit()
+    rows = conn.execute("SELECT id FROM caller_markers").fetchall()
+    assert [r[0] for r in rows] == [42]
+
+    # 3. Valid minimum max_attempts=1 opens and commits normally.
+    with _deferred_commits(conn, immediate=True, max_attempts=1):
+        assert conn.in_transaction is True
+        assert conn._defer_commit is True
+        conn.execute("INSERT INTO caller_markers (id) VALUES (99)")
+    assert conn.in_transaction is False
+    assert conn._defer_commit is False
+    rows = conn.execute("SELECT id FROM caller_markers ORDER BY id").fetchall()
+    assert [r[0] for r in rows] == [42, 99]
+

@@ -672,8 +672,13 @@ def _record_wrapper_failure_once(
 ) -> None:
     """Record outer-wrapper diagnostics at most once per failed scoped entry."""
     scope = getattr(_SCOPED_EXTRACT_CACHE, "store", None)
-    cached = scope.get(text) if scope is not None else None
-    if isinstance(cached, _ScopedExtractError):
+    cached = None
+    if scope is not None:
+        try:
+            cached = scope.get(text)
+        except TypeError:
+            cached = None
+    if isinstance(cached, _ScopedExtractError) and cached.exc is exc:
         if cached.wrapper_reported:
             return
         cached.wrapper_reported = True
