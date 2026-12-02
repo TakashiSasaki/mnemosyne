@@ -25,6 +25,7 @@ Accordingly, the `gpt-6-luna` profile:
 - **Sampling (`temperature` removal & determinism loss)**: Because `gpt-6-luna` rejects non-default `temperature` (e.g. `0`) and only supports the default (`1`), dropping `temperature` changes deterministic `temperature=0` requests to model-default sampling (`1`). Callers cannot rely on `temperature=0` for repeatable/deterministic extraction outputs.
 - **Token budget (`max_completion_tokens`)**: On reasoning-capable models, `max_completion_tokens` caps combined reasoning + visible output tokens. The proxy preserves the caller's integer budget verbatim without inflating it; callers sending small budgets may receive empty visible content with `finish_reason="length"` if reasoning consumes the budget.
 - **No streaming**: Requests with `stream: true` are rejected with `HTTP 400` (`streaming_not_supported`).
+- **Strict null-parameter rejection (intentional)**: `stream` must be a JSON boolean and `max_tokens` / `max_completion_tokens` must be positive JSON integers. Sending `null` for these fields is rejected with `HTTP 400` rather than coerced or stripped, preserving strict validation semantics for Mnemosyne 4.0.0.
 - **Loopback HTTP & LLM conflict detector**: Mnemosyne's LLM conflict detector rejects non-HTTPS base URLs (`http://127.0.0.1:...`) when enabled. Because `openai-compat-proxy` is a loopback-only HTTP server without TLS termination, conflict detection is unsupported over `http://127.0.0.1:8798/v1` and must remain disabled when using this proxy.
 - **Upstream LLM double call**: Unmodified Mnemosyne `remember(..., extract=True)` may issue multiple Chat Completions requests per invocation (for example, extraction plus secondary processing/conflict checks when enabled). Each outbound call is billed independently by OpenAI; the proxy enforces `upReq.GetBody = nil` so the proxy itself never adds automatic retries on top.
 
@@ -36,12 +37,12 @@ Accordingly, the `gpt-6-luna` profile:
 
 ## Security & Operational Bounds
 
-- **Loopback only**: Default `127.0.0.1:8798`; non-loopback or hostname listen addresses are rejected at startup. No public Caddy or tunnel exposure.
+- **Loopback only**: Default `127.0.0.1:8798`; non-loopback, hostname, missing, empty (`127.0.0.1:`), or zero (`127.0.0.1:0`) port listen addresses are rejected at startup. No public Caddy or tunnel exposure.
 - **Fixed upstream**: Hardcoded to `https://api.openai.com/v1/chat/completions` in `cmd/openai-compat-proxy`. Redirects are disabled (`http.ErrUseLastResponse`); any `3xx` upstream response is converted to `502 Bad Gateway` (`upstream_redirect_forbidden`) and `Location` headers are never forwarded. Ambient `HTTP_PROXY`/`HTTPS_PROXY` env vars are ignored (`Transport.Proxy = nil`).
 - **Header hygiene**: Inbound hop-by-hop and forwarding headers (`Connection`, `X-Forwarded-*`, `Forwarded`, `X-Real-IP`, `Via`, etc.) are not forwarded. Duplicate `Authorization` or `Content-Type` headers are rejected (`401` / `415`).
 - **Auth**: Requires a single valid `Authorization: Bearer <token>` header; forwarded upstream without storing or logging the key.
 - **Strict JSON**: Rejects malformed JSON, trailing data, non-object bodies, duplicate JSON keys at any depth, JSON nesting deeper than `64` levels (`400`), and ambiguous parameter types.
-- **Resource bounds**: Request body max `2 MiB` (`413`), response body max `4 MiB` (`502`), max concurrency `4` with bounded queue (`4`, returning `503 server_busy` on saturation or wait timeout), request/upstream timeout `60s` (`504`) applied before semaphore acquisition (aligned with `http.Server.WriteTimeout = RequestTimeout + 20s`), client cancellation propagation (`499 canceled` including during response reads), and `upReq.GetBody = nil` to prevent `net/http` (HTTP/1.1 or HTTP/2) from automatically retrying chargeable POSTs.
+- **Resource bounds**: Request body max `2 MiB` (`413`), response body max `4 MiB` (`502`), max concurrency `4` with bounded queue (`4`, returning `503 server_busy` on saturation or wait timeout), request/upstream timeout `60s` (`504`) applied before semaphore acquisition (aligned with `http.Server.WriteTimeout = RequestTimeout + 20s` and `server.Shutdown` deadline `RequestTimeout + 20s`), client cancellation propagation (`499 canceled` including during response reads), and `upReq.GetBody = nil` to prevent `net/http` (HTTP/1.1 or HTTP/2) from automatically retrying chargeable POSTs.
 - **Log hygiene**: Logs only allowlisted metadata (`method`, `path`, `status`, `duration_ms`, `outcome`, allowlisted `model`, `transforms`, numeric `usage`, allowlisted `finish_reason`). Never logs request bodies, prompts, arbitrary keys, raw upstream errors, or credentials.
 
 ## Build, Run & Rollback
@@ -52,7 +53,7 @@ make build-openai-compat-proxy
 ./bin/openai-compat-proxy --listen 127.0.0.1:8798 --request-timeout 60s --max-concurrency 4
 ```
 
-Systemd template: [`deploy/openai-compat-proxy.service`](../deploy/openai-compat-proxy.service).
+Systemd template: [`deploy/openai-compat-proxy.service`](../deploy/openai-compat-proxy.service) (uses `%h/.local/bin/openai-compat-proxy` and `TimeoutStopSec=95s` to exceed the `80s` graceful shutdown deadline). Point `~/.local/bin/openai-compat-proxy` (symlink) at the active binary (for example, a staged release binary pre-merge or `/data/mnemosyne-mcp-bridge/main/bin/openai-compat-proxy` post-merge), or override `ExecStart=` via a systemd drop-in. External staging/cutover runbooks should ensure that symlink or drop-in targets the intended binary rather than assuming `main/bin` exists pre-merge.
 
 ### Environment Variables, Fallback & Systemd Ordering
 

@@ -13,6 +13,7 @@ import (
 	"os"
 	"os/signal"
 	"runtime/debug"
+	"strconv"
 	"syscall"
 	"time"
 
@@ -64,10 +65,8 @@ func run() error {
 		return nil
 	}
 
-	host, _, err := net.SplitHostPort(*listen)
-	ip := net.ParseIP(host)
-	if err != nil || ip == nil || !ip.IsLoopback() {
-		return errors.New("listen address must use a literal loopback IP and port")
+	if err := validateListenAddr(*listen); err != nil {
+		return err
 	}
 	if *timeout <= 0 {
 		return errors.New("request-timeout must be positive")
@@ -94,27 +93,53 @@ func run() error {
 		return err
 	}
 
-	server := &http.Server{
-		Handler:           p.Handler(),
-		ReadHeaderTimeout: 5 * time.Second,
-		ReadTimeout:       15 * time.Second,
-		// WriteTimeout covers ReadTimeout (15s) + RequestTimeout + response write margin
-		// so the server never drops a paid upstream response before it is flushed.
-		WriteTimeout: *timeout + 20*time.Second,
-		IdleTimeout:  60 * time.Second,
-	}
-
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
-
-	serveErr := make(chan error, 1)
-	go func() { serveErr <- server.Serve(listener) }()
 
 	slog.Info("openai-compat-proxy ready",
 		"version", buildVersion(),
 		"listen", listener.Addr().String(),
 		"upstream_url", compatproxy.DefaultUpstreamURL,
 	)
+
+	return serveAndShutdown(ctx, listener, p.Handler(), *timeout)
+}
+
+const shutdownGraceMargin = 20 * time.Second
+
+func validateListenAddr(addr string) error {
+	host, port, err := net.SplitHostPort(addr)
+	ip := net.ParseIP(host)
+	if err != nil || ip == nil || !ip.IsLoopback() {
+		return errors.New("listen address must use a literal loopback IP and port")
+	}
+	portNum, err := strconv.ParseUint(port, 10, 16)
+	if err != nil || portNum == 0 {
+		return errors.New("listen address must specify an explicit non-zero port (1-65535)")
+	}
+	return nil
+}
+
+func shutdownDeadline(requestTimeout time.Duration) time.Duration {
+	return requestTimeout + shutdownGraceMargin
+}
+
+func newHTTPServer(handler http.Handler, requestTimeout time.Duration) *http.Server {
+	return &http.Server{
+		Handler:           handler,
+		ReadHeaderTimeout: 5 * time.Second,
+		ReadTimeout:       15 * time.Second,
+		// WriteTimeout covers ReadTimeout (15s) + RequestTimeout + response write margin
+		// so the server never drops a paid upstream response before it is flushed.
+		WriteTimeout: shutdownDeadline(requestTimeout),
+		IdleTimeout:  60 * time.Second,
+	}
+}
+
+func serveAndShutdown(ctx context.Context, listener net.Listener, handler http.Handler, requestTimeout time.Duration) error {
+	server := newHTTPServer(handler, requestTimeout)
+	serveErr := make(chan error, 1)
+	go func() { serveErr <- server.Serve(listener) }()
 
 	var result error
 	select {
@@ -125,7 +150,9 @@ func run() error {
 		}
 	}
 
-	shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	// Align graceful shutdown deadline with requestTimeout + grace margin so in-flight
+	// paid upstream POSTs are drained instead of killed prematurely.
+	shutdownCtx, cancel := context.WithTimeout(context.Background(), shutdownDeadline(requestTimeout))
 	defer cancel()
 	if err := server.Shutdown(shutdownCtx); err != nil && result == nil {
 		result = err

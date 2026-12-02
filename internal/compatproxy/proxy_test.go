@@ -3,6 +3,8 @@ package compatproxy
 import (
 	"bytes"
 	"context"
+	"crypto/tls"
+	"encoding/binary"
 	"encoding/json"
 	"io"
 	"log/slog"
@@ -267,9 +269,12 @@ func TestValidationRejections(t *testing.T) {
 		{"max_tokens_negative", `{"model":"gpt-6-luna","max_tokens":-5}`},
 		{"max_tokens_float", `{"model":"gpt-6-luna","max_tokens":10.5}`},
 		{"max_tokens_string", `{"model":"gpt-6-luna","max_tokens":"10"}`},
+		{"max_tokens_null", `{"model":"gpt-6-luna","max_tokens":null}`},
 		{"max_completion_invalid", `{"model":"gpt-6-luna","max_completion_tokens":0}`},
+		{"max_completion_null", `{"model":"gpt-6-luna","max_completion_tokens":null}`},
 		{"stream_true", `{"model":"gpt-6-luna","stream":true}`},
 		{"stream_string", `{"model":"gpt-6-luna","stream":"false"}`},
+		{"stream_null", `{"model":"gpt-6-luna","stream":null}`},
 	}
 
 	for _, tc := range cases {
@@ -981,4 +986,145 @@ func TestSemaphoreQueueTimeout(t *testing.T) {
 	if upstreamCalls.Load() != 0 {
 		t.Fatalf("upstream calls = %d, want 0 (timed-out queued request must not POST upstream)", upstreamCalls.Load())
 	}
+}
+
+func TestNoRetryOnHTTP2MidStreamResetAndRefusedStream(t *testing.T) {
+	body := `{"model":"gpt-6-luna","messages":[{"role":"user","content":"hi"}]}`
+
+	// 1. Actual httptest TLS HTTP/2 server inducing mid-stream RST_STREAM via http.ErrAbortHandler.
+	var midStreamCalls atomic.Int32
+	var sawHTTP2 atomic.Bool
+	h2Upstream := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		midStreamCalls.Add(1)
+		if r.ProtoMajor == 2 {
+			sawHTTP2.Store(true)
+		}
+		_, _ = io.ReadAll(r.Body)
+		panic(http.ErrAbortHandler)
+	}))
+	h2Upstream.EnableHTTP2 = true
+	h2Upstream.StartTLS()
+	defer h2Upstream.Close()
+
+	pMid, _ := newTestProxy(t, h2Upstream.URL)
+	pMid.client.Transport.(*http.Transport).TLSClientConfig = h2Upstream.Client().Transport.(*http.Transport).TLSClientConfig
+	srvMid := httptest.NewServer(pMid.Handler())
+	defer srvMid.Close()
+
+	reqMid, _ := http.NewRequest(http.MethodPost, srvMid.URL+"/v1/chat/completions", strings.NewReader(body))
+	reqMid.Header.Set("Authorization", "Bearer test-key")
+	respMid, err := http.DefaultClient.Do(reqMid)
+	if err != nil {
+		t.Fatalf("mid-stream h2 req: %v", err)
+	}
+	respMid.Body.Close()
+	if respMid.StatusCode != http.StatusBadGateway {
+		t.Fatalf("mid-stream h2 status = %d, want 502", respMid.StatusCode)
+	}
+	if !sawHTTP2.Load() {
+		t.Fatal("expected upstream request to negotiate HTTP/2")
+	}
+	if got := midStreamCalls.Load(); got != 1 {
+		t.Fatalf("mid-stream h2 upstream calls = %d, want 1 (must not retry)", got)
+	}
+
+	// 2. Raw TLS ALPN h2 listener sending an explicit HTTP/2 RST_STREAM (REFUSED_STREAM = 0x7).
+	tlsCert := h2Upstream.TLS.Certificates[0]
+	ln, err := tls.Listen("tcp", "127.0.0.1:0", &tls.Config{
+		Certificates: []tls.Certificate{tlsCert},
+		NextProtos:   []string{"h2"},
+	})
+	if err != nil {
+		t.Fatalf("tls.Listen: %v", err)
+	}
+	defer ln.Close()
+
+	var headersFrames atomic.Int32
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for {
+			conn, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			wg.Add(1)
+			go func(c netConnWithTimeout) {
+				defer wg.Done()
+				defer c.Close()
+				_ = c.SetDeadline(time.Now().Add(5 * time.Second))
+
+				preface := make([]byte, 24)
+				if _, err := io.ReadFull(c, preface); err != nil {
+					return
+				}
+				// Send empty server SETTINGS frame.
+				if _, err := c.Write([]byte{0, 0, 0, 0x4, 0, 0, 0, 0, 0}); err != nil {
+					return
+				}
+
+				var hdr [9]byte
+				for {
+					if _, err := io.ReadFull(c, hdr[:]); err != nil {
+						return
+					}
+					length := int(hdr[0])<<16 | int(hdr[1])<<8 | int(hdr[2])
+					frameType := hdr[3]
+					flags := hdr[4]
+					streamID := binary.BigEndian.Uint32(hdr[5:9]) & 0x7fffffff
+
+					if length > 0 {
+						payload := make([]byte, length)
+						if _, err := io.ReadFull(c, payload); err != nil {
+							return
+						}
+					}
+
+					switch frameType {
+					case 0x4: // SETTINGS
+						if flags&0x1 == 0 {
+							_, _ = c.Write([]byte{0, 0, 0, 0x4, 0x1, 0, 0, 0, 0})
+						}
+					case 0x1: // HEADERS
+						headersFrames.Add(1)
+						// Send RST_STREAM (0x3) with ErrCodeRefusedStream (0x7) on streamID.
+						var rst [13]byte
+						rst[2] = 4   // length = 4
+						rst[3] = 0x3 // type = RST_STREAM
+						binary.BigEndian.PutUint32(rst[5:9], streamID)
+						binary.BigEndian.PutUint32(rst[9:13], 0x7) // REFUSED_STREAM
+						_, _ = c.Write(rst[:])
+					}
+				}
+			}(conn)
+		}
+	}()
+
+	pRefused, _ := newTestProxy(t, "https://"+ln.Addr().String()+"/v1/chat/completions")
+	pRefused.client.Transport.(*http.Transport).TLSClientConfig = h2Upstream.Client().Transport.(*http.Transport).TLSClientConfig
+	srvRefused := httptest.NewServer(pRefused.Handler())
+	defer srvRefused.Close()
+
+	reqRefused, _ := http.NewRequest(http.MethodPost, srvRefused.URL+"/v1/chat/completions", strings.NewReader(body))
+	reqRefused.Header.Set("Authorization", "Bearer test-key")
+	respRefused, err := http.DefaultClient.Do(reqRefused)
+	if err != nil {
+		t.Fatalf("refused-stream h2 req: %v", err)
+	}
+	respRefused.Body.Close()
+	ln.Close()
+	wg.Wait()
+
+	if respRefused.StatusCode != http.StatusBadGateway {
+		t.Fatalf("refused-stream h2 status = %d, want 502", respRefused.StatusCode)
+	}
+	if got := headersFrames.Load(); got != 1 {
+		t.Fatalf("refused-stream h2 HEADERS frames = %d, want 1 (must not replay POST on REFUSED_STREAM)", got)
+	}
+}
+
+type netConnWithTimeout interface {
+	io.ReadWriteCloser
+	SetDeadline(time.Time) error
 }
