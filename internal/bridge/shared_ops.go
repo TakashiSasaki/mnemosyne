@@ -192,6 +192,10 @@ func adjustBatchSchema(rawSchema *any) {
 					}
 					if metaProp, ok := itemProps["metadata"].(map[string]any); ok {
 						metaProp["type"] = []string{"object", "array"}
+						desc, _ := metaProp["description"].(string)
+						if !strings.Contains(desc, "NOT embedded, FTS-indexed") {
+							metaProp["description"] = strings.TrimSpace(desc + " " + metadataPayloadOnlyNote)
+						}
 					}
 				}
 			}

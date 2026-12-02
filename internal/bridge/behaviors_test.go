@@ -474,3 +474,39 @@ func TestB8StatsActiveBeamTotalAndDeleteHeadHandlers(t *testing.T) {
 	}
 	_ = delRes.Body.Close()
 }
+
+func TestMetadataPayloadOnlyAndRecallDescriptions(t *testing.T) {
+	mf := newMnemosyneFixture(t)
+	_, s := startMnemosyneBridge(t, mf)
+
+	_, listResp, _ := rpc(t, s.URL, "tools/list", map[string]any{})
+	tools := rpcResult(t, listResp)["tools"].([]any)
+	toolMap := map[string]map[string]any{}
+	for _, raw := range tools {
+		tm := raw.(map[string]any)
+		toolMap[tm["name"].(string)] = tm
+	}
+
+	for _, name := range []string{"mnemosyne_remember", "mnemosyne_shared_remember"} {
+		tm := toolMap[name]
+		if tm == nil {
+			t.Fatalf("missing tool %s in tools/list", name)
+		}
+		props := tm["inputSchema"].(map[string]any)["properties"].(map[string]any)
+		metaDesc, _ := props["metadata"].(map[string]any)["description"].(string)
+		if !strings.Contains(metaDesc, metadataPayloadOnlyNote) {
+			t.Fatalf("%s metadata description missing payload-only note: %q", name, metaDesc)
+		}
+	}
+
+	for _, name := range []string{"mnemosyne_recall", "mnemosyne_recall_full", "mnemosyne_shared_recall"} {
+		tm := toolMap[name]
+		if tm == nil {
+			t.Fatalf("missing tool %s in tools/list", name)
+		}
+		desc, _ := tm["description"].(string)
+		if !strings.Contains(desc, recallMetadataNote) {
+			t.Fatalf("%s description missing recall metadata note: %q", name, desc)
+		}
+	}
+}

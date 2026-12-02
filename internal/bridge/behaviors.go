@@ -87,6 +87,11 @@ func normalizeAgentName(raw string) string {
 	}
 }
 
+const (
+	metadataPayloadOnlyNote = "Stored as payload only; NOT embedded, FTS-indexed, or searchable/filterable via recall. Include any searchable keywords, tags, project names, or identifiers in `content` as well."
+	recallMetadataNote      = "Does not filter or match on `metadata` fields. For structured key/slot or graph lookups, use `mnemosyne_recall_canonical`, `mnemosyne_triple_query`, or `mnemosyne_shared_get`."
+)
+
 // adjustToolDefinition updates upstream tool descriptions and schemas to document
 // caps, full-text recall behavior, enums, retrieval tools, and accept array/object metadata cleanly.
 func adjustToolDefinition(tool *mcp.Tool, lim behaviorLimits) {
@@ -100,14 +105,14 @@ func adjustToolDefinition(tool *mcp.Tool, lim behaviorLimits) {
 		relaxMetadataSchema(&tool.InputSchema)
 	case "mnemosyne_shared_recall":
 		tool.Description = strings.TrimSpace(tool.Description) +
-			fmt.Sprintf(" Note: Returns full untruncated content up to %d characters (indicated by content_length and truncated fields). Multi-word queries use hybrid re-ranking and automatic token fallback when the upstream lexical gate returns 0 hits. To fetch a known shared memory directly without search, call mnemosyne_shared_get(memory_id='sf_...') or mnemosyne_shared_get(key='...').", lim.RecallCap)
+			fmt.Sprintf(" Note: Returns full untruncated content up to %d characters (indicated by content_length and truncated fields). Multi-word queries use hybrid re-ranking and automatic token fallback when the upstream lexical gate returns 0 hits. To fetch a known shared memory directly without search, call mnemosyne_shared_get(memory_id='sf_...') or mnemosyne_shared_get(key='...'). %s", lim.RecallCap, recallMetadataNote)
 	case "mnemosyne_get":
 		tool.Description = strings.TrimSpace(tool.Description) +
 			" Note: Supports both private bank IDs and shared surface IDs ('sf_...' or store='surface', or via mnemosyne_shared_get) with strict store isolation."
 		adjustGetSchema(&tool.InputSchema)
 	case "mnemosyne_recall":
 		tool.Description = strings.TrimSpace(tool.Description) +
-			fmt.Sprintf(" Note: Returns full untruncated content up to %d characters (indicated by content_length and truncated fields). If truncated=true, call mnemosyne_get or mnemosyne_recall_full.", lim.RecallCap)
+			fmt.Sprintf(" Note: Returns full untruncated content up to %d characters (indicated by content_length and truncated fields). If truncated=true, call mnemosyne_get or mnemosyne_recall_full. %s", lim.RecallCap, recallMetadataNote)
 	case "mnemosyne_remember":
 		if lim.MaxWriteChars > 0 {
 			tool.Description = strings.TrimSpace(tool.Description) +
@@ -157,9 +162,13 @@ func relaxMetadataSchema(rawSchema *any) {
 	}
 	metaProp["type"] = []string{"object", "array"}
 	desc, _ := metaProp["description"].(string)
-	if !strings.Contains(desc, "Arrays are automatically normalized") {
-		metaProp["description"] = strings.TrimSpace(desc + " (JSON object preferred; arrays of tag strings are automatically normalized to {\"tags\": [...]}).")
+	if !strings.Contains(desc, "arrays of tag strings are automatically normalized") {
+		desc = strings.TrimSpace(desc + " (JSON object preferred; arrays of tag strings are automatically normalized to {\"tags\": [...]}).")
 	}
+	if !strings.Contains(desc, "NOT embedded, FTS-indexed") {
+		desc = strings.TrimSpace(desc + " " + metadataPayloadOnlyNote)
+	}
+	metaProp["description"] = desc
 	if updated, err := json.Marshal(schema); err == nil {
 		*rawSchema = json.RawMessage(updated)
 	}
@@ -174,7 +183,7 @@ func buildRecallFullTool(recallSchema json.RawMessage) *mcp.Tool {
 	openWorld := false
 	return &mcp.Tool{
 		Name:        "mnemosyne_recall_full",
-		Description: "Search Mnemosyne for relevant memories (hybrid vector + FTS5 + importance with bridge re-ranking and 0-hit token fallback) and automatically fetch full, untruncated content for every hit via mnemosyne_get. Eliminates the 500-character recall truncation cap in a single tool call.",
+		Description: "Search Mnemosyne for relevant memories (hybrid vector + FTS5 + importance with bridge re-ranking and 0-hit token fallback) and automatically fetch full, untruncated content for every hit via mnemosyne_get. Eliminates the 500-character recall truncation cap in a single tool call. " + recallMetadataNote,
 		InputSchema: schema,
 		Annotations: &mcp.ToolAnnotations{
 			Title:         "Recall Memories (Full Text)",
