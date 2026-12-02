@@ -1041,6 +1041,11 @@ func TestNoRetryOnHTTP2MidStreamResetAndRefusedStream(t *testing.T) {
 
 	var headersFrames atomic.Int32
 	var wg sync.WaitGroup
+	var (
+		mu       sync.Mutex
+		conns    []netConnWithTimeout
+		lnClosed bool
+	)
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
@@ -1049,6 +1054,14 @@ func TestNoRetryOnHTTP2MidStreamResetAndRefusedStream(t *testing.T) {
 			if err != nil {
 				return
 			}
+			mu.Lock()
+			if lnClosed {
+				mu.Unlock()
+				_ = conn.Close()
+				return
+			}
+			conns = append(conns, conn)
+			mu.Unlock()
 			wg.Add(1)
 			go func(c netConnWithTimeout) {
 				defer wg.Done()
@@ -1102,7 +1115,9 @@ func TestNoRetryOnHTTP2MidStreamResetAndRefusedStream(t *testing.T) {
 	}()
 
 	pRefused, _ := newTestProxy(t, "https://"+ln.Addr().String()+"/v1/chat/completions")
-	pRefused.client.Transport.(*http.Transport).TLSClientConfig = h2Upstream.Client().Transport.(*http.Transport).TLSClientConfig
+	pRefusedTransport := pRefused.client.Transport.(*http.Transport)
+	pRefusedTransport.TLSClientConfig = h2Upstream.Client().Transport.(*http.Transport).TLSClientConfig
+	defer pRefusedTransport.CloseIdleConnections()
 	srvRefused := httptest.NewServer(pRefused.Handler())
 	defer srvRefused.Close()
 
@@ -1113,7 +1128,14 @@ func TestNoRetryOnHTTP2MidStreamResetAndRefusedStream(t *testing.T) {
 		t.Fatalf("refused-stream h2 req: %v", err)
 	}
 	respRefused.Body.Close()
+	pRefusedTransport.CloseIdleConnections()
 	ln.Close()
+	mu.Lock()
+	lnClosed = true
+	for _, c := range conns {
+		_ = c.Close()
+	}
+	mu.Unlock()
 	wg.Wait()
 
 	if respRefused.StatusCode != http.StatusBadGateway {
