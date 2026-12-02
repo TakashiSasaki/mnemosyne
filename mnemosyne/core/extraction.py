@@ -19,12 +19,13 @@ Extraction uses temperature=0.0 (deterministic) so re-ingesting the same
 content does not create near-duplicate facts in the facts table.
 """
 
+import collections
+import contextlib
 import logging
 import os
 import re
+import threading
 from typing import List, Tuple
-
-import collections
 
 logger = logging.getLogger(__name__)
 
@@ -545,6 +546,23 @@ def _extract_facts_impl(text: str) -> Tuple[List[str], List[Tuple[str, str, str]
     return [], []
 
 
+_SCOPED_EXTRACT_CACHE = threading.local()
+
+
+@contextlib.contextmanager
+def scoped_extract_cache():
+    """Share one _extract_facts_impl() pass across extract_facts and
+    extract_facts_with_triples within a single remember() call without
+    leaking stale entries across independent calls or tests.
+    """
+    prev = getattr(_SCOPED_EXTRACT_CACHE, "store", None)
+    _SCOPED_EXTRACT_CACHE.store = {} if prev is None else prev
+    try:
+        yield
+    finally:
+        _SCOPED_EXTRACT_CACHE.store = prev
+
+
 def extract_facts(text: str) -> List[str]:
     """
     Extract structured fact strings from raw text using LLM.
@@ -553,6 +571,14 @@ def extract_facts(text: str) -> List[str]:
     half of the payload. Returns 0-5 fact strings; [] when no tier yields
     usable output.
     """
+    scope = getattr(_SCOPED_EXTRACT_CACHE, "store", None)
+    if scope is not None:
+        cached = scope.get(text)
+        if cached is not None:
+            return cached[0]
+        result = _extract_facts_impl(text)
+        scope[text] = result
+        return result[0]
     facts, _kg_triples = _extract_facts_impl(text)
     return facts
 
@@ -572,6 +598,14 @@ def extract_facts_with_triples(
         (facts, triples) — facts matches extract_facts() exactly; triples is
         a list of validated (subject, predicate, object) tuples (possibly []).
     """
+    scope = getattr(_SCOPED_EXTRACT_CACHE, "store", None)
+    if scope is not None:
+        cached = scope.get(text)
+        if cached is not None:
+            return cached
+        result = _extract_facts_impl(text)
+        scope[text] = result
+        return result
     cached = _EXTRACT_CACHE.get(text)
     if cached is not None:
         return cached

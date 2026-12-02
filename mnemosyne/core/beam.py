@@ -3122,13 +3122,15 @@ def _extract_and_store_facts(
         from mnemosyne.core.extraction import (
             extract_facts_safe,
             extract_triples_for_beam,
+            scoped_extract_cache,
         )
         from mnemosyne.core.filters import current_write_policy
 
         if write_policy is None:
             write_policy = current_write_policy()
-        facts = extract_facts_safe(content)
-        kg_triples = extract_triples_for_beam(content)
+        with scoped_extract_cache():
+            facts = extract_facts_safe(content)
+            kg_triples = extract_triples_for_beam(content)
         if not facts and not kg_triples:
             return
 
@@ -3185,7 +3187,7 @@ def _store_kg_triples(beam: "BeamMemory", triples, source: str = "") -> int:
     try:
         from mnemosyne.core.triples import TripleStore
 
-        kg = TripleStore(db_path=beam.db_path)
+        kg = TripleStore(db_path=beam.db_path, conn=beam.conn)
         valid_from = datetime.now().isoformat()[:10]
         for subject, predicate, obj in triples:
             kg.add(
@@ -6800,7 +6802,9 @@ class BeamMemory:
 
                 facts = self.episodic_graph.extract_facts(content, memory_id)
                 for fact in facts:
-                    self.episodic_graph.store_fact(fact, memory_id)
+                    self.episodic_graph.store_fact(
+                        fact, memory_id, session_id=self.session_id
+                    )
 
                 # Link graph edges between gist and facts
                 for fact in facts:
