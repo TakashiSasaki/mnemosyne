@@ -2,6 +2,8 @@
 
 `openai-compat-proxy` is a standalone, Go-standard-library, loopback-only HTTP proxy (`cmd/openai-compat-proxy`, `internal/compatproxy`) designed to translate legacy OpenAI Chat Completions parameters sent by unmodified Mnemosyne 4.0.0 (`max_tokens`, `temperature`, `stop`) into the parameter set accepted by `gpt-6-luna` on `https://api.openai.com/v1/chat/completions`.
 
+For a new host, follow `docs/deployment.md` on this repository's `main` branch. It covers both checkouts, the two OpenAI API routes, and the systemd dependencies for boot.
+
 ## Empirical Parameter Probing Evidence (`gpt-6-luna`)
 
 All probing used minimal synthetic requests against `https://api.openai.com/v1/chat/completions` with `model: "gpt-6-luna"` and `max_completion_tokens` (no real memory data):
@@ -26,7 +28,7 @@ Accordingly, the `gpt-6-luna` profile:
 - **Token budget (`max_completion_tokens`)**: On reasoning-capable models, `max_completion_tokens` caps combined reasoning + visible output tokens. The proxy preserves the caller's integer budget verbatim without inflating it; callers sending small budgets may receive empty visible content with `finish_reason="length"` if reasoning consumes the budget.
 - **No streaming**: Requests with `stream: true` are rejected with `HTTP 400` (`streaming_not_supported`).
 - **Strict null-parameter rejection (intentional)**: `stream` must be a JSON boolean and `max_tokens` / `max_completion_tokens` must be positive JSON integers. Sending `null` for these fields is rejected with `HTTP 400` rather than coerced or stripped, preserving strict validation semantics for Mnemosyne 4.0.0.
-- **Loopback HTTP & LLM conflict detector**: Mnemosyne's LLM conflict detector rejects non-HTTPS base URLs (`http://127.0.0.1:...`) when enabled. Because `openai-compat-proxy` is a loopback-only HTTP server without TLS termination, conflict detection is unsupported over `http://127.0.0.1:8798/v1` and must remain disabled when using this proxy.
+- **LLM conflict detector**. Mnemosyne's separate conflict detector requires an HTTPS endpoint. Configure `MNEMOSYNE_CONFLICT_LLM_BASE_URL` explicitly if enabling it. The loopback HTTP route in this guide is for Chat Completions used by the summary client.
 - **Upstream LLM double call**: Unmodified Mnemosyne `remember(..., extract=True)` may issue multiple Chat Completions requests per invocation (for example, extraction plus secondary processing/conflict checks when enabled). Each outbound call is billed independently by OpenAI; the proxy enforces `upReq.GetBody = nil` so the proxy itself never adds automatic retries on top.
 
 ## Endpoints & Unsupported Surfaces
@@ -66,6 +68,6 @@ Systemd template: [`deploy/openai-compat-proxy.service`](../deploy/openai-compat
 > **Warning**: Reverting *only* `MNEMOSYNE_LLM_BASE_URL=https://api.openai.com/v1` while leaving `MNEMOSYNE_LLM_MODEL=gpt-6-luna` will **fail with HTTP 400** because unmodified Mnemosyne 4.0.0 sends `max_tokens`, `temperature=0`, and `stop` directly to OpenAI, which `gpt-6-luna` rejects.
 
 1. Restore the complete backed-up LLM configuration in `~/.config/mnemosyne/env` (`MNEMOSYNE_LLM_BASE_URL`, `MNEMOSYNE_LLM_MODEL`, `MNEMOSYNE_LLM_API_KEY` / `OPENAI_API_KEY`, and any provider settings), **or** explicitly disable remote LLM extraction if no compatible direct model is configured.
-2. Remove any `openai-compat-proxy.service` systemd drop-in dependency on `mnemosyne-mcp-upstream.service`, run `systemctl --user daemon-reload`, and restart `mnemosyne-mcp-upstream.service` (and `mnemosyne-mcp-bridge.service` if needed).
+2. Remove any `openai-compat-proxy.service` systemd drop-in dependency on `mnemosyne-mcp-upstream.service`, run `systemctl --user daemon-reload`, and restart `mnemosyne-mcp-upstream.service` (and `mnemosyne-mcp.service` if needed).
 3. Verify service availability (`GET /healthz` on the bridge and a basic MCP tool call).
 4. Disable and stop the proxy: `systemctl --user disable --now openai-compat-proxy.service`.

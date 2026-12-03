@@ -5,9 +5,7 @@ Wants=network-online.target
 
 [Service]
 Type=simple
-# Point %h/.local/bin/openai-compat-proxy (symlink) at the active binary
-# (for example a staged binary pre-merge or /data/mnemosyne-mcp-bridge/main/bin/openai-compat-proxy
-# post-merge), or override ExecStart via a systemd drop-in.
+# Install the built binary or a link to the selected release at this path.
 ExecStart=%h/.local/bin/openai-compat-proxy --listen 127.0.0.1:8798 --request-timeout 60s --max-concurrency 4
 # Must exceed --request-timeout + 20s graceful shutdown margin (80s) so in-flight
 # paid upstream POSTs drain cleanly instead of receiving SIGKILL.
