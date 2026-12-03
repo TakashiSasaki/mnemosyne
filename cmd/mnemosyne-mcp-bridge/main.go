@@ -56,6 +56,8 @@ func run() error {
 	backend := flag.String("backend-url", "http://127.0.0.1:8797/mcp", "upstream Streamable HTTP Mnemosyne MCP endpoint")
 	protocol := flag.String("backend-protocol", "2025-06-18", "initialization-based backend protocol revision")
 	timeout := flag.Duration("request-timeout", 90*time.Second, "maximum backend request duration")
+	startupTimeout := flag.Duration("backend-startup-timeout", 20*time.Second, "deadline for backend initialization and catalog discovery (0 disables retries)")
+	maintenanceLock := flag.String("maintenance-lock", "", "optional flock path shared with the database snapshot command")
 	keepalive := flag.Duration("keepalive-interval", 30*time.Second, "interval between backend pings")
 	probeTimeout := flag.Duration("backend-probe-timeout", 5*time.Second, "deadline for a backend ping")
 	serverName := flag.String("server-name", "mnemosyne-mcp-bridge", "MCP server identity advertised to clients")
@@ -87,6 +89,8 @@ func run() error {
 		BackendProtocol:     *protocol,
 		Version:             buildVersion(),
 		RequestTimeout:      *timeout,
+		StartupTimeout:      *startupTimeout,
+		MaintenanceLock:     *maintenanceLock,
 		KeepAliveInterval:   *keepalive,
 		ProbeTimeout:        *probeTimeout,
 		ServerName:          *serverName,

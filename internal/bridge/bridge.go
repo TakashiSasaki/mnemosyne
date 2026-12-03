@@ -37,6 +37,8 @@ type Config struct {
 	ServerWebsiteURL    string
 	ServerIcons         []mcp.Icon
 	RequestTimeout      time.Duration
+	StartupTimeout      time.Duration
+	MaintenanceLock     string
 	HTTPClient          *http.Client
 	Logger              *slog.Logger
 	KeepAliveInterval   time.Duration
@@ -98,6 +100,9 @@ func New(ctx context.Context, cfg Config) (_ *Bridge, err error) {
 	if cfg.RequestTimeout <= 0 {
 		return nil, errors.New("request timeout must be positive")
 	}
+	if cfg.StartupTimeout < 0 {
+		return nil, errors.New("startup timeout cannot be negative")
+	}
 	if cfg.KeepAliveInterval == 0 {
 		cfg.KeepAliveInterval = 30 * time.Second
 	}
@@ -126,11 +131,15 @@ func New(ctx context.Context, cfg Config) (_ *Bridge, err error) {
 	// Do not follow a backend redirect into another trust boundary.
 	copyClient := *client
 	copyClient.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
-	connectCtx, cancel := context.WithTimeout(ctx, cfg.RequestTimeout)
+	budget := cfg.StartupTimeout
+	if budget == 0 {
+		budget = cfg.RequestTimeout
+	}
+	startup, cancel := context.WithTimeout(ctx, budget)
 	defer cancel()
-	session, err := connectLegacy(connectCtx, cfg.BackendURL, cfg.BackendProtocol, cfg.Version, &copyClient)
+	session, catalog, err := startBackend(startup, cfg, &copyClient)
 	if err != nil {
-		return nil, fmt.Errorf("initialize backend: %w", err)
+		return nil, err
 	}
 	if cfg.RecallCap <= 0 {
 		cfg.RecallCap = DefaultRecallCap
@@ -143,7 +152,7 @@ func New(ctx context.Context, cfg Config) (_ *Bridge, err error) {
 	}
 	shStore, err := newSharedStore(cfg.SharedDBPath, cfg.SharedKeysDBPath)
 	if err != nil {
-		_ = session.Close()
+		_ = session.closeWithin(startup)
 		return nil, fmt.Errorf("initialize shared store: %w", err)
 	}
 	b := &Bridge{
@@ -163,16 +172,12 @@ func New(ctx context.Context, cfg Config) (_ *Bridge, err error) {
 			err = fmt.Errorf("invalid backend catalog: %v", recovered)
 		}
 		if err != nil {
-			_ = session.Close()
+			_ = session.closeWithin(startup)
 			if b.sharedStore != nil {
 				_ = b.sharedStore.Close()
 			}
 		}
 	}()
-	catalog, err := readCatalog(connectCtx, session)
-	if err != nil {
-		return nil, fmt.Errorf("import backend catalog: %w", err)
-	}
 	b.catalogFingerprint = hex.EncodeToString(catalog.fingerprint[:])
 	info := catalog.info
 	caps := &mcp.ServerCapabilities{}
@@ -193,6 +198,9 @@ func New(ctx context.Context, cfg Config) (_ *Bridge, err error) {
 		Capabilities: caps,
 		Logger:       cfg.Logger,
 	})
+	if cfg.MaintenanceLock != "" {
+		b.server.AddReceivingMiddleware(maintenanceGate(cfg.MaintenanceLock, cfg.RequestTimeout, cfg.Logger))
+	}
 	var recallSchema json.RawMessage
 	if caps.Tools != nil {
 		seen := map[string]bool{}
@@ -266,7 +274,7 @@ func New(ctx context.Context, cfg Config) (_ *Bridge, err error) {
 		},
 	})
 	if b.hasSharedStatsTool && cfg.SharedDBPath == "" {
-		b.ensureSharedDBDiscovered(connectCtx)
+		b.ensureSharedDBDiscovered(startup)
 	}
 	return b, nil
 }

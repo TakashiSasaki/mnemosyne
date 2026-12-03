@@ -61,7 +61,7 @@ func connectLegacy(ctx context.Context, url, protocol, version string, client *h
 		_, err = c.send(ctx, "notifications/initialized", map[string]any{}, false)
 	}
 	if err != nil {
-		_ = c.Close()
+		_ = c.closeWithin(ctx)
 		return nil, err
 	}
 	return c, nil
@@ -249,12 +249,16 @@ func (c *legacyClient) headers(r *http.Request) {
 func (c *legacyClient) markClosed() { c.closed.Do(func() { close(c.done) }) }
 func (c *legacyClient) Wait() error { <-c.done; return nil }
 func (c *legacyClient) Close() error {
+	return c.closeWithin(context.Background())
+}
+
+func (c *legacyClient) closeWithin(parent context.Context) error {
 	c.markClosed()
 	c.cleanup.Do(func() {
 		if c.sessionID == "" {
 			return
 		}
-		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		ctx, cancel := context.WithTimeout(parent, 2*time.Second)
 		defer cancel()
 		request, _ := http.NewRequestWithContext(ctx, "DELETE", c.url, nil)
 		c.headers(request)

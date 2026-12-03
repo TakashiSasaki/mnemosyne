@@ -9,7 +9,7 @@ This setup uses systemd user services, a standalone Python environment, and the 
 | `TakashiSasaki/mnemosyne-mcp-bridge` | `main` | MCP bridge, launcher, and systemd templates |
 | `TakashiSasaki/mnemosyne-mcp-bridge` | `feature/openai-compat-proxy` | Go Chat Completions compatibility proxy and its systemd unit |
 | `mnemosyne-oss/mnemosyne` | `v4.0.0` at `1302fd66c3efc99a19e16d9079c9782e957aea51` | Published backend |
-| `TakashiSasaki/mnemosyne` | `fix/v4.0.0-kg-extraction-transactions` | Optional backend with the fork's KG, packaging, and working-memory trim fixes |
+| `TakashiSasaki/mnemosyne` | `fix/v4.0.0-kg-extraction-transactions` | Optional backend with KG, packaging, trim, and host maintenance changes |
 
 Include both bridge refs and the selected core ref when handing off the repositories. Check that the transferred refs contain the expected commits and docs. The instructions below take the published backend by default. For a fork backend, follow the fork branch's root `AGENTS.md` to build a separate, revision-stamped Python installation.
 
@@ -67,9 +67,9 @@ MNEMOSYNE_LLM_MODEL=gpt-6-luna
 MNEMOSYNE_LLM_API_KEY=<chat-completions-project-key>
 ```
 
-- The backend sends embeddings directly to OpenAI. The byte cap limits the text that goes into a vector. Store and full-text recall retain the full note. Reuse the embedding model, dimension, and prefixes when moving an existing database. A model-space or dimension change needs a planned reindex.
+- The backend sends embeddings directly to OpenAI. With the host-maintenance fork and `MNEMOSYNE_EMBEDDING_CHUNK_DOCUMENTS=true`, it splits documents at UTF-8 character boundaries and embeds each section within the configured cap. The existing indexes store a normalized average of the sections for each document. The document and full-text index retain the complete text. Reuse the embedding model, dimension, and prefixes when moving an existing database. A model-space or dimension change needs a planned reindex.
 - The backend sends Chat Completions to the loopback proxy. The proxy forwards requests to OpenAI with the configured bearer key, maps `max_tokens` to `max_completion_tokens`, and removes legacy `temperature` and `stop`. Mnemosyne 4.0.0 reads `MNEMOSYNE_LLM_API_KEY` for this route. Its separate conflict detector defaults to off and requires an HTTPS endpoint if enabled.
-- The service defaults use `~/.local/share/mnemosyne/data`. Use explicit environment paths for a different location. Keep the default DB, named banks, shared DB, and `shared/bridge_shared_keys.db` together when transferring an existing installation. Take a consistent copy with the source writers stopped.
+- The service defaults use `~/.local/share/mnemosyne/data`. Use explicit environment paths for a different location. Keep the default DB, named banks, shared DB, and `shared/bridge_shared_keys.db` together when transferring an existing installation. Use the coordinated snapshot described below or stop the source writers while taking a consistent copy.
 - Working-memory retention defaults to 168 hours in the backend. Set `MNEMOSYNE_WM_TTL_HOURS` to the host's retention policy. Ordinary `sleep` considers unpinned pending memories after half that period. The operator can select larger bridge write limits with `--max-write-chars` and `--max-shared-write-chars` in a service override.
 
 ## Start at boot
@@ -110,6 +110,54 @@ systemctl --user restart tunnel-client@mnemosyne.service
 ```
 
 Use the destination's `curl` executable path in `ExecStartPre`. The HTTP readiness check matters because the bridge process can start before its MCP backend is ready. For HTTPS clients, route the authorized reverse proxy to the bridge's `/mcp` and enable that reverse proxy at boot. The three internal listeners stay on loopback.
+
+## Daily SQLite backup
+
+Build the maintenance fork in a separate, revision-stamped Python environment with `sqlite-vec` installed. Point `~/.local/opt/mnemosyne-runtime/maintenance-core` to that environment. The bridge and snapshot unit must use the same stable lock path, `%t/mnemosyne-maintenance.lock` in the unit templates. When the bridge uses an `ExecStart` override, include `--maintenance-lock %t/mnemosyne-maintenance.lock` there as well. Keep traffic that changes shared-key state on the bridge so a tool call holds the lock for the entire update. Keep the lock file in place while either process is active.
+
+```bash
+install -Dm644 "$mnemo_bridge_checkout/deploy/mnemosyne-snapshot.service" "$mnemo_units/mnemosyne-snapshot.service"
+install -Dm644 "$mnemo_bridge_checkout/deploy/mnemosyne-snapshot.timer" "$mnemo_units/mnemosyne-snapshot.timer"
+systemctl --user daemon-reload
+systemctl --user restart mnemosyne-mcp.service
+curl -fsS --retry 20 --retry-connrefused --retry-delay 1 http://127.0.0.1:8787/healthz
+systemctl --user start mnemosyne-snapshot.service
+systemctl --user enable --now mnemosyne-snapshot.timer
+systemctl --user list-timers --all mnemosyne-snapshot.timer
+```
+
+The timer runs at 18:00 UTC daily and catches up after a missed scheduled run. The snapshot job waits up to 100 seconds for maintenance and SQLite writer locks, then uses SQLite's backup API to copy the databases while writes are frozen. It validates and publishes the complete archive under `~/.local/share/mnemosyne/backups/host-snapshots` and leaves prior archives available. The manifest records file checksums, memory counts, and digests of all current and historical shared-key rows.
+
+## Restore and roll back
+
+Restore into a new private directory. The command checks each database's checksum and SQLite integrity along with the memory counts, current shared keys, and historical revisions captured at backup time.
+
+```bash
+mnemo_python="$HOME/.local/opt/mnemosyne-runtime/maintenance-core/bin/python"
+"$mnemo_python" -m mnemosyne.host_snapshot restore \
+  --snapshot "$mnemo_home/backups/host-snapshots/<archive>" \
+  --into "$mnemo_home/verified-restore-<archive>"
+```
+
+To activate a verified restore, first stop the snapshot timer and service, the bridge, and the upstream service. Stop any other processes writing the same databases. Copy the active `data/config.yaml`, if present, and any independently managed non-SQLite files into the verified restore at their existing relative paths. The snapshot contains the selected SQLite databases and its manifest. Move the current data directory aside as a unit with its SQLite sidecars, then move the verified restore into the configured data directory. Startup recreates transient caches and lock files. Keep the moved-aside data to preserve writes that occurred after the snapshot. Start the upstream and bridge, repeat the MCP checks, and re-enable the timer. If the restored data must be rolled back, repeat the service stop and directory swap using the moved-aside original.
+
+To switch back to an earlier maintenance release, restore the previously active bridge and upstream drop-ins and point `maintenance-core` at that release's Python environment. Check the effective configuration with `systemctl --user cat`. An upstream `40-backend-release.conf` takes precedence over `30-host-maintenance.conf` and can also set the interpreter used by `ExecStartPre`.
+
+To roll back to the stack before host maintenance, disable `mnemosyne-snapshot.timer` and stop `mnemosyne-snapshot.service`. Move `30-host-maintenance.conf` out of both service drop-in directories and move the upstream `40-backend-release.conf` out if it is present. The earlier `10-root-runtime.conf` files select the previous bridge binary and stock Python environment. After either configuration rollback, run `systemctl --user daemon-reload`, restart the upstream and bridge, and repeat the MCP checks. Document chunking uses the existing index schema, so a configuration rollback can keep the new vectors and current databases. Use the separate data restore procedure if a database rollback is required.
+
+## Embedding repair and failure logs
+
+For a specific active working-memory ID with a missing embedding, run the command below first for inspection. To apply it, run with `--apply` under the same environment file, model, dimension, input caps and chunking setting as the backend. The command writes the two index entries in one transaction, then reports `already_indexed` on a repeat run.
+
+```bash
+systemd-run --user --wait --pipe --collect \
+  -p "EnvironmentFile=$HOME/.config/mnemosyne/env" \
+  -E MNEMOSYNE_EMBEDDING_CHUNK_DOCUMENTS=true \
+  "$mnemo_python" -m mnemosyne.host_backfill \
+  --db "$mnemo_home/data/shared/mnemosyne.db" --memory-id '<memory-id>'
+```
+
+Check `journalctl --user-unit mnemosyne-snapshot.service` for snapshot failures. The bridge journal records when the backend startup wait begins and whether it recovers or reaches its deadline. The upstream journal distinguishes embedding generation errors from index write errors. The one-off backfill command reports these two stages separately as well.
 
 ## Check the deployment
 
