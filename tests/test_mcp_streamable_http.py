@@ -20,6 +20,8 @@ from unittest.mock import AsyncMock, patch
 
 import pytest
 
+from mnemosyne import __version__
+
 
 def _starlette_available() -> bool:
     try:
@@ -501,6 +503,7 @@ class TestStreamableHttpBearerRejection:
             assert "result" in init_body and "error" not in init_body
             assert init_body["result"]["protocolVersion"] == "2025-03-26"
             assert init_body["result"]["serverInfo"]["name"] == "mnemosyne"
+            assert init_body["result"]["serverInfo"]["version"] == __version__
 
             session_id = init.headers.get("mcp-session-id")
             assert session_id, "initialize must mint a session id"

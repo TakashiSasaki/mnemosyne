@@ -99,6 +99,7 @@ except ImportError:
     AuthenticatedUser = None
     AccessToken = None
 
+from mnemosyne import __version__
 from mnemosyne.mcp_tools import get_tool_definitions, handle_tool_call
 from mnemosyne.runtime_context import set_request_token_name  # noqa: F401 (used in middleware)
 
@@ -534,6 +535,7 @@ def _build_mcp_server() -> Server:
 
     return Server(
         "mnemosyne",
+        version=__version__,
         on_list_tools=_on_list_tools,
         on_call_tool=_on_call_tool,
     )
