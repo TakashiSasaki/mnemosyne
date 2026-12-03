@@ -51,4 +51,16 @@ make build
 - `deploy/mnemosyne-mcp-upstream.service`: runs unmodified upstream Mnemosyne MCP on `127.0.0.1:8797` via `scripts/run-upstream.sh`.
 - `deploy/mnemosyne-mcp-bridge.service`: runs `bin/mnemosyne-mcp-bridge` on `127.0.0.1:8787`.
 
+## OpenAI API Compatibility Proxy
+
+This repository also contains `openai-compat-proxy` on the `feature/openai-compat-proxy` branch. It runs as a separate systemd user service and forwards Mnemosyne 4.0.0 Chat Completions requests from `127.0.0.1:8798` to OpenAI for `gpt-6-luna`. It maps `max_tokens` to `max_completion_tokens` and removes `temperature` and `stop`.
+
+For this route, set `MNEMOSYNE_LLM_BASE_URL=http://127.0.0.1:8798/v1` and supply the bearer credential through `MNEMOSYNE_LLM_API_KEY`. Start `openai-compat-proxy.service` before `mnemosyne-mcp-upstream.service`. Embedding requests use the independently configured `MNEMOSYNE_EMBEDDING_API_URL`.
+
+Read the branch's runbook for the service template, configuration, and verification commands.
+
+```bash
+git show feature/openai-compat-proxy:docs/openai-compat-proxy.md
+```
+
 Licensed under the [MIT License](LICENSE).
