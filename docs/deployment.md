@@ -107,6 +107,7 @@ To activate a verified restore, first stop the snapshot timer and service, the b
 Build and test the candidate in a new release directory. Take a fresh backup and save the previous `current` target. Stop the snapshot timer and service before changing the active release. Put the candidate unit files in the user unit directory and move the release symlink atomically.
 
 ```bash
+systemctl --user stop mnemosyne-snapshot.timer mnemosyne-snapshot.service
 install -m 644 "$mnemo_release"/units/* "$mnemo_units/"
 mnemo_switch=$(mktemp -d "$mnemo_runtime/.switch-XXXXXX")
 ln -s -- "$mnemo_release" "$mnemo_switch/current"
@@ -114,6 +115,7 @@ mv -Tf -- "$mnemo_switch/current" "$mnemo_runtime/current"
 rmdir -- "$mnemo_switch"
 systemctl --user daemon-reload
 systemctl --user restart openai-compat-proxy.service mnemosyne-mcp-upstream.service mnemosyne-mcp.service
+curl -fsS --retry 20 --retry-connrefused --retry-delay 1 http://127.0.0.1:8787/healthz
 "$mnemo_runtime/current/bin/mnemosyne-check-host"
 systemctl --user start mnemosyne-snapshot.service
 systemctl --user enable --now mnemosyne-snapshot.timer

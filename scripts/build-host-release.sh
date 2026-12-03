@@ -51,7 +51,7 @@ build_go proxy "$proxy_revision" openai-compat-proxy
 core_version="4.0.0+local.${core_revision:0:12}"
 sed -i "s/^__version__ = \"4\.0\.0\"$/__version__ = \"$core_version\"/" "$stage/core/mnemosyne/__init__.py"
 grep -Fxq "__version__ = \"$core_version\"" "$stage/core/mnemosyne/__init__.py"
-uv build --wheel --out-dir "$release/wheels" "$stage/core"
+uv build --quiet --python python3.12 --wheel --out-dir "$release/wheels" "$stage/core"
 uv venv --python python3.12 "$release/core"
 uv pip install --python "$release/core/bin/python" -r "$stage/bridge/deploy/requirements-fork.txt" "$release"/wheels/*.whl
 uv pip check --python "$release/core/bin/python"
