@@ -1,16 +1,17 @@
 # mnemosyne-mcp-bridge
 
-A Go MCP bridge in front of the standalone Mnemosyne MCP server (`mnemosyne.cli mcp`). For a fresh Linux host, follow the [deployment guide](docs/deployment.md).
+A Go MCP bridge in front of the standalone Mnemosyne MCP server (`mnemosyne.cli mcp`). To recreate the full stack on a fresh Linux host, use the [deployment guide](docs/deployment.md). It builds the bridge, compatibility proxy and maintenance backend from Git revisions, installs the systemd units and verifies MCP, backup and restore.
 
 ```text
 client (Antigravity / ChatGPT tunnel / Caddy HTTPS / Hermes MCP)
    -> 127.0.0.1:8787   mnemosyne-mcp-bridge        (this Go bridge)
-   -> 127.0.0.1:8797   upstream Mnemosyne MCP      (unmodified, standalone uv venv at ~/.local/share/mnemosyne/venv)
+   -> 127.0.0.1:8797   standalone Mnemosyne MCP    (revision-stamped Python environment)
+                       -> 127.0.0.1:8798           OpenAI Chat Completions compatibility proxy
 ```
 
 ## Features
 
-1. **Zero Upstream Monkey-Patching**: Replaces `/data/mnemosyne-mcp` Python monkey-patches (`Server.version`, `uvicorn server_header=False`, `/healthz`) in a single static Go binary while running `python -m mnemosyne.cli mcp` unmodified on `127.0.0.1:8797`.
+1. **Standalone backend**. The Go bridge fronts `python -m mnemosyne.cli mcp` on `127.0.0.1:8797`. The deployment guide builds the maintained Python fork as a separate package.
 2. **Untruncated Recall & Write-Length Guardrails (`B1`, `B2/D2`)**:
    - Upstream runs with `MNEMOSYNE_RECALL_CONTENT_CAP=100000` so `mnemosyne_recall` and `mnemosyne_shared_recall` return full untruncated memories (matching `--recall-cap=100000`).
    - Enriches `mnemosyne_remember`, `mnemosyne_shared_remember`, `mnemosyne_recall`, `mnemosyne_shared_recall`, and `mnemosyne_validate` responses with `input_length`, `stored_length`, `content_length`, `recall_cap`, and `truncated` flags.
@@ -48,8 +49,9 @@ make build
 
 ## Service Units
 
-- `deploy/mnemosyne-mcp-upstream.service`: runs unmodified upstream Mnemosyne MCP on `127.0.0.1:8797` via `scripts/run-upstream.sh`.
+- `deploy/mnemosyne-mcp-upstream.service` runs the standalone backend on `127.0.0.1:8797`.
 - `deploy/mnemosyne-mcp-bridge.service` runs the installed Go bridge on `127.0.0.1:8787`.
+- `deploy/mnemosyne-snapshot.timer` schedules the coordinated SQLite backup.
 
 ## OpenAI API Compatibility Proxy
 
@@ -59,10 +61,6 @@ For this route, set `MNEMOSYNE_LLM_BASE_URL=http://127.0.0.1:8798/v1` and supply
 
 With Secure MCP Tunnel, start the user services in the order `openai-compat-proxy.service` → `mnemosyne-mcp-upstream.service` → `mnemosyne-mcp.service` → `tunnel-client@mnemosyne.service`. The tunnel client waits for HTTP 200 from `http://127.0.0.1:8787/healthz` before MCP discovery.
 
-Read the branch's runbook for the service template, configuration, and verification commands.
-
-```bash
-git show feature/openai-compat-proxy:docs/openai-compat-proxy.md
-```
+The host builder fetches the proxy at the revision recorded in [deploy/revisions.env](deploy/revisions.env). The proxy branch documents the HTTP transformations and its standalone configuration. [Proxy runbook](https://github.com/TakashiSasaki/mnemosyne-mcp-bridge/blob/feature/openai-compat-proxy/docs/openai-compat-proxy.md)
 
 Licensed under the [MIT License](LICENSE).

@@ -5,7 +5,8 @@ Wants=network-online.target mnemosyne-mcp-upstream.service
 
 [Service]
 Type=simple
-ExecStart=%h/.local/bin/mnemosyne-mcp-bridge --listen 127.0.0.1:8787 --backend-url http://127.0.0.1:8797/mcp --server-name mnemosyne --server-title "Mnemosyne Memory" --backend-startup-timeout 20s --maintenance-lock %t/mnemosyne-maintenance.lock
+UMask=0077
+ExecStart=%h/.local/opt/mnemosyne-runtime/current/bin/mnemosyne-mcp-bridge --listen 127.0.0.1:8787 --backend-url http://127.0.0.1:8797/mcp --server-name mnemosyne --server-title "Mnemosyne Memory" --max-write-chars 65000 --max-shared-write-chars 65000 --shared-db-path %h/.local/share/mnemosyne/data/shared/mnemosyne.db --backend-startup-timeout 20s --maintenance-lock %t/mnemosyne-maintenance.lock
 Restart=always
 RestartSec=3
 

@@ -1,10 +1,11 @@
 [Unit]
 Description=Standalone Mnemosyne MCP Streamable HTTP backend
-After=network-online.target
-Wants=network-online.target
+After=network-online.target openai-compat-proxy.service
+Wants=network-online.target openai-compat-proxy.service
 
 [Service]
 Type=simple
+UMask=0077
 # Keep legacy Hermes-relative Mnemosyne paths in the standalone service directory.
 Environment=HERMES_HOME=%h/.local/share
 Environment=MNEMOSYNE_HOME=%h/.local/share/mnemosyne
@@ -14,8 +15,10 @@ Environment=MNEMOSYNE_SHARED_DB_PATH=%h/.local/share/mnemosyne/data/shared/mnemo
 Environment=MNEMOSYNE_BACKUP_DIR=%h/.local/share/mnemosyne/backups
 Environment=MNEMOSYNE_LEXICAL_GATE_MIN=0.15
 Environment=MNEMOSYNE_RECALL_CONTENT_CAP=100000
+Environment=MNEMOSYNE_UPSTREAM_PYTHON=%h/.local/opt/mnemosyne-runtime/current/core/bin/python
 EnvironmentFile=%h/.config/mnemosyne/env
-ExecStart=%h/.local/bin/mnemosyne-run-upstream --transport streamable-http --host 127.0.0.1 --port 8797
+ExecStartPre=%h/.local/opt/mnemosyne-runtime/current/core/bin/python -I -m mnemosyne.cli --version
+ExecStart=%h/.local/opt/mnemosyne-runtime/current/bin/mnemosyne-run-upstream --transport streamable-http --host 127.0.0.1 --port 8797
 Restart=always
 RestartSec=3
 

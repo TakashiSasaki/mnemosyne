@@ -1,0 +1,5 @@
+mcp==2.3.0
+numpy==2.5.5
+PyYAML==6.0.4
+sqlite-vec==0.1.9
+httpx==0.29.0

@@ -7,4 +7,4 @@ After=mnemosyne-mcp.service
 Type=oneshot
 UMask=0077
 TimeoutStartSec=180
-ExecStart=%h/.local/opt/mnemosyne-runtime/maintenance-core/bin/python -m mnemosyne.host_snapshot snapshot --data %h/.local/share/mnemosyne/data --backup-root %h/.local/share/mnemosyne/backups/host-snapshots --lock %t/mnemosyne-maintenance.lock
+ExecStart=%h/.local/opt/mnemosyne-runtime/current/core/bin/python -m mnemosyne.host_snapshot snapshot --data %h/.local/share/mnemosyne/data --backup-root %h/.local/share/mnemosyne/backups/host-snapshots --lock %t/mnemosyne-maintenance.lock

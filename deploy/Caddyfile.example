@@ -1,0 +1,15 @@
+# Replace the hostname and add the client networks authorized on this host.
+# This example assumes Caddy is the directly reachable HTTPS server.
+mnemosyne.example.com {
+	@trusted_mcp {
+		path /mcp /mcp/*
+		remote_ip 127.0.0.1 ::1
+	}
+	handle @trusted_mcp {
+		reverse_proxy 127.0.0.1:8787 {
+			flush_interval -1
+			header_up Host {upstream_hostport}
+		}
+	}
+	respond 403
+}

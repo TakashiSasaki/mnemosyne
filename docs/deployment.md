@@ -1,95 +1,58 @@
 # Deploy Mnemosyne MCP on a Linux host
 
-This setup uses systemd user services, a standalone Python environment, and the Go toolchain declared in the bridge's `go.mod`. The example uses Python 3.12, `uv`, `make`, `curl`, and `jq`. Run the installation as the user who will own the services and the SQLite stores.
+Use this guide to build the Mnemosyne service stack on a Linux host with systemd user services. Run the installation as the account that will own the SQLite stores. Install Bash, Git, tar, curl, jq, Python 3.12, uv and a Go toolchain that can select the version declared in `go.mod`. Building needs access to GitHub, Python package indexes and the Go module proxy configured on the destination.
 
-## Source branches
-
-| Repository | Branch or release | Role |
-| --- | --- | --- |
-| `TakashiSasaki/mnemosyne-mcp-bridge` | `main` | MCP bridge, launcher, and systemd templates |
-| `TakashiSasaki/mnemosyne-mcp-bridge` | `feature/openai-compat-proxy` | Go Chat Completions compatibility proxy and its systemd unit |
-| `mnemosyne-oss/mnemosyne` | `v4.0.0` at `1302fd66c3efc99a19e16d9079c9782e957aea51` | Published backend |
-| `TakashiSasaki/mnemosyne` | `fix/v4.0.0-kg-extraction-transactions` | Optional backend with KG, packaging, trim, and host maintenance changes |
-
-Include both bridge refs and the selected core ref when handing off the repositories. Check that the transferred refs contain the expected commits and docs. The instructions below take the published backend by default. For a fork backend, follow the fork branch's root `AGENTS.md` to build a separate, revision-stamped Python installation.
-
-## Install the binaries and units
-
-Set these two paths to the checkouts of the corresponding bridge branches.
+## Build a release from GitHub
 
 ```bash
-mnemo_bridge_checkout=/absolute/path/to/bridge-main
-mnemo_proxy_checkout=/absolute/path/to/openai-compat-proxy-checkout
-mnemo_bin="$HOME/.local/bin"
-mnemo_units="$HOME/.config/systemd/user"
+git clone https://github.com/TakashiSasaki/mnemosyne-mcp-bridge.git
+cd mnemosyne-mcp-bridge
+
+mnemo_runtime="$HOME/.local/opt/mnemosyne-runtime"
 mnemo_home="$HOME/.local/share/mnemosyne"
+mnemo_units="$HOME/.config/systemd/user"
+mnemo_config="$HOME/.config/mnemosyne"
+mnemo_release="$mnemo_runtime/releases/$(git rev-parse --short=12 HEAD)-$(date -u +%Y%m%dT%H%M%SZ)"
 
-make -C "$mnemo_bridge_checkout" build
-make -C "$mnemo_proxy_checkout" build-openai-compat-proxy
-
-install -Dm755 "$mnemo_bridge_checkout/bin/mnemosyne-mcp-bridge" "$mnemo_bin/mnemosyne-mcp-bridge"
-install -Dm755 "$mnemo_bridge_checkout/scripts/run-upstream.sh" "$mnemo_bin/mnemosyne-run-upstream"
-install -Dm755 "$mnemo_proxy_checkout/bin/openai-compat-proxy" "$mnemo_bin/openai-compat-proxy"
-install -Dm644 "$mnemo_bridge_checkout/deploy/mnemosyne-mcp-upstream.service" "$mnemo_units/mnemosyne-mcp-upstream.service"
-install -Dm644 "$mnemo_bridge_checkout/deploy/mnemosyne-mcp-bridge.service" "$mnemo_units/mnemosyne-mcp.service"
-install -Dm644 "$mnemo_proxy_checkout/deploy/openai-compat-proxy.service" "$mnemo_units/openai-compat-proxy.service"
-
-"$mnemo_bin/mnemosyne-mcp-bridge" --version
-"$mnemo_bin/openai-compat-proxy" --version
+./scripts/build-host-release.sh "$mnemo_release"
+cat "$mnemo_release/source-revisions"
 ```
 
-Each Go binary reports its source revision as `+local.<sha>`. For the published Python backend, create a fresh environment at the path used by the launcher. Run under the service account with a Python 3.12 interpreter on `PATH`.
+The builder archives the checked-out bridge commit and fetches the exact proxy and backend revisions from [deploy/revisions.env](../deploy/revisions.env). The proxy is published on [feature/openai-compat-proxy](https://github.com/TakashiSasaki/mnemosyne-mcp-bridge/tree/feature/openai-compat-proxy). The [backend deployment branch](https://github.com/TakashiSasaki/mnemosyne/tree/fix/v4.0.0-kg-extraction-transactions) provides long-document embedding, scoped repair and coordinated snapshots. The output includes the binaries, standalone Python environment, unit templates, configuration examples, source revisions and the installed dependency inventory. Build at the final release path so the Python environment's absolute paths stay valid.
+
+Keep the runtime and its `current` symlink, the SQLite stores, backups, credentials and service logs on a filesystem available whenever the services must run. On a host where the source checkout is on a removable filesystem, put the release and service data elsewhere. The units start their executables from the installed release.
+
+## Install and start a new host
+
+The following installs the default units for a fresh account. On an existing stack, review the effective units and overrides with `systemctl --user cat` and use the release-switch procedure below.
 
 ```bash
-install -d -m 700 "$mnemo_home"
-uv venv --python python3.12 "$mnemo_home/venv"
-uv pip install --python "$mnemo_home/venv/bin/python" \
-  'mnemosyne-memory[mcp]==4.0.0' 'mcp==2.3.0' \
-  'numpy>=1.26.4,<3' 'sqlite-vec==0.1.9' 'httpx>=0.27,<1'
-```
-
-NumPy and sqlite-vec are installed explicitly for this backend. Use `MNEMOSYNE_UPSTREAM_PYTHON` in the environment file to select a different standalone interpreter, such as the fork.
-
-## Configure the two OpenAI API routes
-
-Create `~/.config/mnemosyne/env` as a private file owned by the service user with mode `0600`. Replace the two placeholders with the appropriate OpenAI project credentials. Keep the file outside the source checkouts.
-
-```ini
-MNEMOSYNE_EMBEDDING_API_URL=https://api.openai.com/v1
-MNEMOSYNE_EMBEDDING_MODEL=text-embedding-3-small
-MNEMOSYNE_EMBEDDING_DIM=1536
-MNEMOSYNE_EMBEDDING_MAX_BYTES=8191
-OPENAI_API_KEY=<embedding-project-key>
-
-MNEMOSYNE_LLM_ENABLED=true
-MNEMOSYNE_LLM_BASE_URL=http://127.0.0.1:8798/v1
-MNEMOSYNE_LLM_MODEL=gpt-6-luna
-MNEMOSYNE_LLM_API_KEY=<chat-completions-project-key>
-```
-
-- The backend sends embeddings directly to OpenAI. With the host-maintenance fork and `MNEMOSYNE_EMBEDDING_CHUNK_DOCUMENTS=true`, it splits documents at UTF-8 character boundaries and embeds each section within the configured cap. The existing indexes store a normalized average of the sections for each document. The document and full-text index retain the complete text. Reuse the embedding model, dimension, and prefixes when moving an existing database. A model-space or dimension change needs a planned reindex.
-- The backend sends Chat Completions to the loopback proxy. The proxy forwards requests to OpenAI with the configured bearer key, maps `max_tokens` to `max_completion_tokens`, and removes legacy `temperature` and `stop`. Mnemosyne 4.0.0 reads `MNEMOSYNE_LLM_API_KEY` for this route. Its separate conflict detector defaults to off and requires an HTTPS endpoint if enabled.
-- The service defaults use `~/.local/share/mnemosyne/data`. Use explicit environment paths for a different location. Keep the default DB, named banks, shared DB, and `shared/bridge_shared_keys.db` together when transferring an existing installation. Use the coordinated snapshot described below or stop the source writers while taking a consistent copy.
-- Working-memory retention defaults to 168 hours in the backend. Set `MNEMOSYNE_WM_TTL_HOURS` to the host's retention policy. Ordinary `sleep` considers unpinned pending memories after half that period. The operator can select larger bridge write limits with `--max-write-chars` and `--max-shared-write-chars` in a service override.
-
-## Start at boot
-
-The service order is the Go OpenAI proxy on loopback port 8798, the Python MCP backend on 8797, then the Go MCP bridge on 8787. Add the proxy dependency to the backend. The bridge unit already orders itself after the backend.
-
-```bash
-mkdir -p "$mnemo_units/mnemosyne-mcp-upstream.service.d"
-cat >"$mnemo_units/mnemosyne-mcp-upstream.service.d/20-openai-compat-proxy.conf" <<'UNIT'
-[Unit]
-Wants=openai-compat-proxy.service
-After=openai-compat-proxy.service
-UNIT
-
+install -d -m 700 "$mnemo_home" "$mnemo_config"
+install -d -m 755 "$mnemo_units"
+if [ ! -e "$mnemo_config/env" ]; then
+  install -m 600 "$mnemo_release/host.env.example" "$mnemo_config/env"
+fi
+ln -s -- "$mnemo_release" "$mnemo_runtime/current"
+install -m 644 "$mnemo_release"/units/* "$mnemo_units/"
 systemctl --user daemon-reload
 systemctl --user enable --now openai-compat-proxy.service mnemosyne-mcp-upstream.service mnemosyne-mcp.service
+
+curl -fsS --retry 20 --retry-connrefused --retry-delay 1 http://127.0.0.1:8787/healthz
+"$mnemo_runtime/current/bin/mnemosyne-check-host"
 loginctl show-user "$(id -un)" -p Linger
 ```
 
-Use `loginctl enable-linger "$(id -un)"` with the host's normal administrative permissions if linger is off and the stack must start before the first login.
+The check initializes the default and shared stores, verifies the MCP catalog and reads statistics. The example environment supports this initial test without paid APIs. To exercise a synthetic write, search and exact retrieval on a disposable store, run `mnemosyne-check-host --write-probe`. For boot before the first login, enable linger for the service account with the destination's administrative permissions.
+
+### Embedding and consolidation providers
+
+In the private `$mnemo_config/env` file, set `OPENAI_API_KEY` and change `MNEMOSYNE_NO_EMBEDDINGS` to `false` to enable direct embeddings. The example uses `text-embedding-3-small` with dimension 1536 and an 8191-byte per-input cap. Long documents are split on UTF-8 character boundaries, each section is embedded, and the existing indexes store a normalized average. The document and full-text index retain the entire text. Reuse the same model, dimension and prefixes when migrating an existing index.
+
+Set `MNEMOSYNE_LLM_API_KEY` and change `MNEMOSYNE_LLM_ENABLED` to `true` to enable the Chat Completions route through the local proxy. The proxy translates the legacy parameters for `gpt-6-luna`. Restart the upstream and bridge after editing the file. Keep the environment file and API keys on the destination host. The default working-memory retention for this bundle is 4320 hours, matching the deployment profile. Select the host's retention policy in the same file.
+
+### HTTPS or Secure MCP Tunnel
+
+For direct HTTPS, adapt [Caddyfile.example](../deploy/Caddyfile.example) with the destination's hostname and authorized client networks. The example limits access to loopback until the operator adds networks. If another proxy terminates client connections, configure client identity and authorization for that topology. Keep the backend and OpenAI proxy on loopback. After installing Caddy, check the authorized endpoint with `mnemosyne-check-host https://<hostname>/mcp`.
 
 For a host with a configured `tunnel-client@mnemosyne.service`, point that profile at the bridge's MCP endpoint `http://127.0.0.1:8787/mcp`. Use the host's existing tunnel supervisor and credential handling. See the [Secure MCP Tunnel documentation](https://developers.openai.com/api/docs/guides/secure-mcp-tunnels).
 
@@ -113,17 +76,15 @@ Use the destination's `curl` executable path in `ExecStartPre`. The HTTP readine
 
 ## Daily SQLite backup
 
-Build the maintenance fork in a separate, revision-stamped Python environment with `sqlite-vec` installed. Point `~/.local/opt/mnemosyne-runtime/maintenance-core` to that environment. The bridge and snapshot unit must use the same stable lock path, `%t/mnemosyne-maintenance.lock` in the unit templates. When the bridge uses an `ExecStart` override, include `--maintenance-lock %t/mnemosyne-maintenance.lock` there as well. Keep traffic that changes shared-key state on the bridge so a tool call holds the lock for the entire update. Keep the lock file in place while either process is active.
+The installed bridge and snapshot service share the lock at `%t/mnemosyne-maintenance.lock`. Route shared-key writes through the bridge so the full update stays inside the lock. The default, named-bank and shared DBs and the bridge's shared-key history DB are backed up together.
+
+After the deployment check has initialized both stores, take a backup and enable the daily timer.
 
 ```bash
-install -Dm644 "$mnemo_bridge_checkout/deploy/mnemosyne-snapshot.service" "$mnemo_units/mnemosyne-snapshot.service"
-install -Dm644 "$mnemo_bridge_checkout/deploy/mnemosyne-snapshot.timer" "$mnemo_units/mnemosyne-snapshot.timer"
-systemctl --user daemon-reload
-systemctl --user restart mnemosyne-mcp.service
-curl -fsS --retry 20 --retry-connrefused --retry-delay 1 http://127.0.0.1:8787/healthz
 systemctl --user start mnemosyne-snapshot.service
 systemctl --user enable --now mnemosyne-snapshot.timer
 systemctl --user list-timers --all mnemosyne-snapshot.timer
+journalctl --user-unit mnemosyne-snapshot.service -n 10
 ```
 
 The timer runs at 18:00 UTC daily and catches up after a missed scheduled run. The snapshot job waits up to 100 seconds for maintenance and SQLite writer locks, then uses SQLite's backup API to copy the databases while writes are frozen. It validates and publishes the complete archive under `~/.local/share/mnemosyne/backups/host-snapshots` and leaves prior archives available. The manifest records file checksums, memory counts, and digests of all current and historical shared-key rows.
@@ -133,7 +94,7 @@ The timer runs at 18:00 UTC daily and catches up after a missed scheduled run. T
 Restore into a new private directory. The command checks each database's checksum and SQLite integrity along with the memory counts, current shared keys, and historical revisions captured at backup time.
 
 ```bash
-mnemo_python="$HOME/.local/opt/mnemosyne-runtime/maintenance-core/bin/python"
+mnemo_python="$mnemo_runtime/current/core/bin/python"
 "$mnemo_python" -m mnemosyne.host_snapshot restore \
   --snapshot "$mnemo_home/backups/host-snapshots/<archive>" \
   --into "$mnemo_home/verified-restore-<archive>"
@@ -141,9 +102,28 @@ mnemo_python="$HOME/.local/opt/mnemosyne-runtime/maintenance-core/bin/python"
 
 To activate a verified restore, first stop the snapshot timer and service, the bridge, and the upstream service. Stop any other processes writing the same databases. Copy the active `data/config.yaml`, if present, and any independently managed non-SQLite files into the verified restore at their existing relative paths. The snapshot contains the selected SQLite databases and its manifest. Move the current data directory aside as a unit with its SQLite sidecars, then move the verified restore into the configured data directory. Startup recreates transient caches and lock files. Keep the moved-aside data to preserve writes that occurred after the snapshot. Start the upstream and bridge, repeat the MCP checks, and re-enable the timer. If the restored data must be rolled back, repeat the service stop and directory swap using the moved-aside original.
 
-To switch back to an earlier maintenance release, restore the previously active bridge and upstream drop-ins and point `maintenance-core` at that release's Python environment. Check the effective configuration with `systemctl --user cat`. An upstream `40-backend-release.conf` takes precedence over `30-host-maintenance.conf` and can also set the interpreter used by `ExecStartPre`.
+## Switch or roll back a release
 
-To roll back to the stack before host maintenance, disable `mnemosyne-snapshot.timer` and stop `mnemosyne-snapshot.service`. Move `30-host-maintenance.conf` out of both service drop-in directories and move the upstream `40-backend-release.conf` out if it is present. The earlier `10-root-runtime.conf` files select the previous bridge binary and stock Python environment. After either configuration rollback, run `systemctl --user daemon-reload`, restart the upstream and bridge, and repeat the MCP checks. Document chunking uses the existing index schema, so a configuration rollback can keep the new vectors and current databases. Use the separate data restore procedure if a database rollback is required.
+Build and test the candidate in a new release directory. Take a fresh backup and save the previous `current` target. Stop the snapshot timer and service before changing the active release. Put the candidate unit files in the user unit directory and move the release symlink atomically.
+
+```bash
+install -m 644 "$mnemo_release"/units/* "$mnemo_units/"
+mnemo_switch=$(mktemp -d "$mnemo_runtime/.switch-XXXXXX")
+ln -s -- "$mnemo_release" "$mnemo_switch/current"
+mv -Tf -- "$mnemo_switch/current" "$mnemo_runtime/current"
+rmdir -- "$mnemo_switch"
+systemctl --user daemon-reload
+systemctl --user restart openai-compat-proxy.service mnemosyne-mcp-upstream.service mnemosyne-mcp.service
+"$mnemo_runtime/current/bin/mnemosyne-check-host"
+systemctl --user start mnemosyne-snapshot.service
+systemctl --user enable --now mnemosyne-snapshot.timer
+```
+
+For configuration rollback, repeat the switch with the previous release and its unit files. Retain the live data if only the deployment configuration changed. Use the separate restore procedure for a data rollback. If migrating a previous manual installation, archive any drop-ins that override `ExecStart`, the interpreter, or the snapshot path, and verify the effective commands with `systemctl --user cat` before starting the new release.
+
+### Check mount dependencies
+
+Inspect the effective paths and live process references for the bridge, backend, backup job, proxy and tunnel or HTTPS entry point. Include executables, working directories, shared libraries, configuration, databases and logs. Confirm that those paths resolve to the filesystems expected to remain available. Where practical, validate a disposable copy in a private mount namespace with the auxiliary filesystem absent. Verify both an already-running stack and a fresh start. Check other host processes and reverse-proxy sites separately before changing a shared mount.
 
 ## Embedding repair and failure logs
 
@@ -159,22 +139,8 @@ systemd-run --user --wait --pipe --collect \
 
 Check `journalctl --user-unit mnemosyne-snapshot.service` for snapshot failures. The bridge journal records when the backend startup wait begins and whether it recovers or reaches its deadline. The upstream journal distinguishes embedding generation errors from index write errors. The one-off backfill command reports these two stages separately as well.
 
-## Check the deployment
+## Verify both API routes
 
-```bash
-systemctl --user is-enabled openai-compat-proxy.service mnemosyne-mcp-upstream.service mnemosyne-mcp.service
-systemctl --user is-active openai-compat-proxy.service mnemosyne-mcp-upstream.service mnemosyne-mcp.service
-curl -fsS http://127.0.0.1:8798/healthz | jq -e '.status == "ok"'
-curl -fsS http://127.0.0.1:8787/healthz | jq -e '.ready == true'
-curl -fsS http://127.0.0.1:8787/mcp \
-  -H 'Content-Type: application/json' \
-  -H 'Accept: application/json, text/event-stream' \
-  -H 'MCP-Protocol-Version: 2026-07-28' \
-  -H 'Mcp-Method: tools/list' \
-  --data '{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientInfo":{"name":"deployment-check","version":"1"},"io.modelcontextprotocol/clientCapabilities":{}}}}' |
-  jq -e '.result.tools | any(.name == "mnemosyne_stats")'
-```
+After enabling the paid providers, use synthetic content in a disposable store. Save a note and confirm an embedding-bearing recall. Run `mnemosyne_sleep` with `force=true` and confirm an episode plus an HTTP 200 completion in the proxy journal. Loopback health checks cover service readiness. These separate calls exercise the configured providers. Repeat the read check through the client-facing endpoint after a restart.
 
-Repeat the MCP read through the actual client entry point after initial deployment and after reboot. For an API check, use a disposable store with synthetic text. Save one note, run `mnemosyne_sleep` with `force=true` against that store, and verify an episode and an HTTP 200 `gpt-6-luna` completion in the proxy journal. Check a vector-bearing recall for the embedding path. Both `/healthz` checks cover local service readiness, so these separate calls verify the two paid API paths.
-
-If Chat Completions returns 401, check that the backend's environment supplies `MNEMOSYNE_LLM_API_KEY`. An OpenAI 400 for `max_tokens` indicates the legacy request reached a model endpoint before conversion. A tunnel that reports connection refused during discovery should have the startup dependencies and bridge readiness check above. Use the service journals to distinguish discovery, tunnel polling, and actual tool delivery.
+If Chat Completions returns 401, check the backend environment file for `MNEMOSYNE_LLM_API_KEY`. An OpenAI 400 for `max_tokens` indicates that the legacy request reached a model endpoint before conversion. A tunnel reporting connection refused during discovery should have the local readiness check above.
