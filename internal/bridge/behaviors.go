@@ -78,6 +78,8 @@ func normalizeAgentName(raw string) string {
 		return "hermes"
 	case strings.Contains(s, "codex"):
 		return "codex"
+	case s == "microsoft copilot", s == "microsoft copilot studio", s == "copilot studio":
+		return "copilot"
 	case strings.Contains(s, "agent-zero") || strings.Contains(s, "agent0") || s == "a0":
 		return "agent-zero"
 	case strings.Contains(s, "chatgpt") || strings.Contains(s, "openai"):
@@ -124,6 +126,8 @@ func adjustToolDefinition(tool *mcp.Tool, lim behaviorLimits) {
 		adjustRememberVeracitySchema(&tool.InputSchema)
 		relaxMetadataSchema(&tool.InputSchema)
 	case "mnemosyne_batch":
+		tool.Description = strings.TrimSpace(tool.Description) +
+			" For remember operations, use metadata.written_by per operation or author_id for the batch to record who wrote the memory."
 		adjustBatchSchema(&tool.InputSchema)
 	case "mnemosyne_update":
 		if lim.MaxWriteChars > 0 {
@@ -325,22 +329,7 @@ func preprocessToolCall(toolName string, rawArgs json.RawMessage, callerAgent st
 					lim.MaxWriteChars, state.inputLength, lim.MaxWriteChars),
 			)
 		}
-		metaObj, norm := normalizeMetadataValue(args["metadata"])
-		if norm {
-			state.metadataNormalized = true
-			changed = true
-		}
-		author := resolveAuthor(args, metaObj, state.attributedTo, callerAgent)
-		if author != "" {
-			state.attributedTo = author
-			if _, exists := metaObj["written_by"]; !exists {
-				metaObj["written_by"] = author
-				changed = true
-			}
-		}
-		if changed || args["metadata"] != nil {
-			args["metadata"] = metaObj
-		}
+		state.attributedTo, state.metadataNormalized, changed = applyRememberAttribution(args, state.attributedTo, callerAgent)
 		state.effectiveContent = content
 		state.effectiveLength = state.inputLength
 
@@ -391,12 +380,14 @@ func preprocessToolCall(toolName string, rawArgs json.RawMessage, callerAgent st
 
 	case "mnemosyne_batch":
 		if ops, ok := args["operations"].([]any); ok {
+			batchAuthor := resolveAuthor(args, nil, "", callerAgent)
 			for i, rawOp := range ops {
 				opMap, ok := rawOp.(map[string]any)
 				if !ok {
 					continue
 				}
-				if opContent, ok := opMap["content"].(string); ok && lim.MaxWriteChars > 0 {
+				opContent, _ := opMap["content"].(string)
+				if lim.MaxWriteChars > 0 {
 					opLen := utf8.RuneCountInString(opContent)
 					if opLen > lim.MaxWriteChars {
 						return rawArgs, state, rejectTooLongResult(
@@ -405,6 +396,16 @@ func preprocessToolCall(toolName string, rawArgs json.RawMessage, callerAgent st
 								i, lim.MaxWriteChars, opLen, lim.MaxWriteChars),
 						)
 					}
+				}
+				if action, _ := opMap["action"].(string); action == "remember" {
+					footerAgent := ""
+					if m := writtenByRe.FindStringSubmatch(opContent); len(m) > 1 {
+						footerAgent = normalizeAgentName(m[1])
+					}
+					_, normalized, updated := applyRememberAttribution(opMap, footerAgent, batchAuthor)
+					state.metadataNormalized = state.metadataNormalized || normalized
+					changed = changed || updated
+					continue
 				}
 				if _, hasMeta := opMap["metadata"]; hasMeta {
 					metaObj, norm := normalizeMetadataValue(opMap["metadata"])
@@ -443,6 +444,20 @@ func preprocessToolCall(toolName string, rawArgs json.RawMessage, callerAgent st
 		return rawArgs, state, nil
 	}
 	return encoded, state, nil
+}
+
+func applyRememberAttribution(args map[string]any, footerAgent, callerAgent string) (author string, normalized, changed bool) {
+	metadata, normalized := normalizeMetadataValue(args["metadata"])
+	author = resolveAuthor(args, metadata, footerAgent, callerAgent)
+	changed = normalized
+	if _, explicit := metadata["written_by"]; !explicit && author != "" {
+		metadata["written_by"] = author
+		changed = true
+	}
+	if changed {
+		args["metadata"] = metadata
+	}
+	return author, normalized, changed
 }
 
 func resolveAuthor(args, metaObj map[string]any, footerAgent, callerAgent string) string {

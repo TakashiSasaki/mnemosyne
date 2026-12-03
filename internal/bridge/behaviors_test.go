@@ -347,6 +347,65 @@ func TestB1SharedRememberLengthEnforcementAndEnrichment(t *testing.T) {
 	}
 }
 
+func TestBatchRememberCarriesWriteAttribution(t *testing.T) {
+	mf := newMnemosyneFixture(t)
+	_, s := startMnemosyneBridge(t, mf)
+
+	for _, tc := range []struct {
+		name  string
+		actor string
+		want  string
+	}{
+		{name: "client name", want: "copilot"},
+		{name: "batch author", actor: "agent-zero", want: "agent-zero"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			args := map[string]any{
+				"operations": []any{
+					map[string]any{"action": "remember", "content": "A synthetic memory."},
+					map[string]any{"action": "remember", "content": "A second memory. [written_by: gemini]", "metadata": []any{"example"}},
+					map[string]any{"action": "remember", "content": "A third memory.", "metadata": map[string]any{"written_by": "explicit"}},
+					map[string]any{"action": "update", "memory_id": "m1", "content": "Edited text."},
+				},
+			}
+			if tc.actor != "" {
+				args["author_id"] = tc.actor
+			}
+			_, resp, _ := rpc(t, s.URL, "tools/call", map[string]any{
+				"name":      "mnemosyne_batch",
+				"arguments": args,
+				"_meta": map[string]any{
+					"io.modelcontextprotocol/protocolVersion":    "2026-07-28",
+					"io.modelcontextprotocol/clientInfo":         map[string]any{"name": "Microsoft Copilot Studio", "version": "1"},
+					"io.modelcontextprotocol/clientCapabilities": map[string]any{},
+				},
+			})
+			rpcResult(t, resp)
+
+			mf.mu.Lock()
+			forwarded := mf.lastArgs["mnemosyne_batch"]["operations"]
+			mf.mu.Unlock()
+			ops, ok := forwarded.([]any)
+			if !ok || len(ops) != 4 {
+				t.Fatalf("expected four forwarded operations, got %#v", forwarded)
+			}
+			for i, want := range []string{tc.want, "gemini", "explicit"} {
+				op := ops[i].(map[string]any)
+				meta, _ := op["metadata"].(map[string]any)
+				if meta["written_by"] != want {
+					t.Errorf("operation %d metadata = %#v, want written_by=%q", i, meta, want)
+				}
+			}
+			if tags := ops[1].(map[string]any)["metadata"].(map[string]any)["tags"]; tags == nil {
+				t.Error("tag array was lost during attribution")
+			}
+			if _, ok := ops[3].(map[string]any)["metadata"]; ok {
+				t.Error("attribution was added to an update")
+			}
+		})
+	}
+}
+
 func TestB3RecallFullAndB1TruncationAnnotations(t *testing.T) {
 	mf := newMnemosyneFixture(t)
 	full7141 := strings.Repeat("X", 7141)
