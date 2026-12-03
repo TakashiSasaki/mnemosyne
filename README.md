@@ -1,6 +1,6 @@
 # mnemosyne-mcp-bridge
 
-A Go MCP bridge that sits in front of the standalone, **unmodified** Mnemosyne MCP server (`mnemosyne.cli mcp`, managed via `uv` under `/home/ubuntu/.local/share/mnemosyne/venv`, completely independent of Hermes) and adjusts its behavior without touching upstream Python code.
+A Go MCP bridge in front of the standalone Mnemosyne MCP server (`mnemosyne.cli mcp`). For a fresh Linux host, follow the [deployment guide](docs/deployment.md).
 
 ```text
 client (Antigravity / ChatGPT tunnel / Caddy HTTPS / Hermes MCP)
@@ -49,7 +49,7 @@ make build
 ## Service Units
 
 - `deploy/mnemosyne-mcp-upstream.service`: runs unmodified upstream Mnemosyne MCP on `127.0.0.1:8797` via `scripts/run-upstream.sh`.
-- `deploy/mnemosyne-mcp-bridge.service`: runs `bin/mnemosyne-mcp-bridge` on `127.0.0.1:8787`.
+- `deploy/mnemosyne-mcp-bridge.service` runs the installed Go bridge on `127.0.0.1:8787`.
 
 ## OpenAI API Compatibility Proxy
 
