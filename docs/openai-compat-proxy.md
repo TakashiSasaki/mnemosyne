@@ -57,7 +57,7 @@ Systemd template: [`deploy/openai-compat-proxy.service`](../deploy/openai-compat
 
 ### Environment Variables, Fallback & Systemd Ordering
 
-- **`MNEMOSYNE_LLM_API_KEY` vs `OPENAI_API_KEY`**: Mnemosyne 4.0.0 checks `MNEMOSYNE_LLM_API_KEY` first and falls back to `OPENAI_API_KEY` when `MNEMOSYNE_LLM_API_KEY` is unset. Keep credentials only in `~/.config/mnemosyne/env` (never in unit files or Git).
+- **Chat Completions credentials**. The standalone Mnemosyne 4.0.0 summary client reads `MNEMOSYNE_LLM_API_KEY` to populate the bearer header. Set it explicitly in `~/.config/mnemosyne/env`. `OPENAI_API_KEY` can supply the embedding client credentials separately.
 - **Base URL & Model**: When routing through the proxy, set `MNEMOSYNE_LLM_BASE_URL=http://127.0.0.1:8798/v1` and `MNEMOSYNE_LLM_MODEL=gpt-6-luna`.
 - **Systemd ordering**: If enabled in production, `openai-compat-proxy.service` must start before `mnemosyne-mcp-upstream.service` (e.g. add `Wants=openai-compat-proxy.service` and `After=openai-compat-proxy.service` in a drop-in for `mnemosyne-mcp-upstream.service`).
 
