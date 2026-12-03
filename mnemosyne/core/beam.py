@@ -7043,17 +7043,8 @@ class BeamMemory:
               )
         """
         params = (self.session_id, cutoff, self.session_id, WORKING_MEMORY_MAX_ITEMS)
-        # #1164: the wm_ad trigger clears only fts_working. vec_working
-        # (keyed by rowid) and the memory_embeddings fallback (keyed by id)
-        # are cleared here for the same rows: the trim set is read once
-        # and every delete uses it.
-        # memory_embeddings carries only memory_id: keep the row while an
-        # episodic parent owns the same id (#1002). The legacy ``memories``
-        # mirror is not a parent tier (#1126).
-        other_owner = (
-            " AND NOT EXISTS (SELECT 1 FROM episodic_memory "
-            "WHERE episodic_memory.id = memory_embeddings.memory_id)"
-        )
+        # #1164: the wm_ad trigger clears fts_working. Use the same trim set
+        # for vec_working and for child cleanup within this transaction.
         owns_transaction = not self.conn.in_transaction
         savepoint = None
         if owns_transaction:
@@ -7092,22 +7083,17 @@ class BeamMemory:
                 if vec_on:
                     self.conn.executemany("DELETE FROM vec_working WHERE rowid = ?", rowids)
                 self.conn.executemany("DELETE FROM working_memory WHERE rowid = ?", rowids)
-                self.conn.executemany(
-                    "DELETE FROM memory_embeddings WHERE memory_id = ?" + other_owner,
-                    [(row[1],) for row in trimmed],
-                )
                 # A trimmed id can still be owned by an episodic parent, in
-                # which case its derived rows stay with that tier. Otherwise
-                # the derived voices and the legacy mirror go with the row,
-                # matching the explicit-forget contract (#1131, #1035, #1126).
-                for (mid,) in [(row[1],) for row in trimmed]:
+                # which case its child rows stay with that tier. Match the
+                # explicit-forget cascade when the last parent is removed.
+                for _, mid in trimmed:
                     if self.conn.execute(
                         "SELECT 1 FROM episodic_memory WHERE id = ? LIMIT 1", (mid,)
                     ).fetchone() is None:
-                        BeamMemory._delete_derived_memory_rows(self.conn, mid)
+                        BeamMemory._delete_unambiguous_memory_children(self.conn, mid)
                         BeamMemory._delete_orphaned_legacy_mirror(self.conn, mid)
             # Inside the try: a failed commit (e.g. a deferred foreign key)
-            # rolls all three deletes back instead of leaving them staged.
+            # rolls back the parent and child deletes together.
             if savepoint is None:
                 self.conn.commit()
             else:

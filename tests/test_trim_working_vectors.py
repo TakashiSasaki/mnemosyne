@@ -46,6 +46,18 @@ def _vec_rowids(beam):
     return {row[0] for row in beam.conn.execute("SELECT rowid FROM vec_working")}
 
 
+def _add_gist(beam, memory_id):
+    beam.conn.execute(
+        "INSERT INTO gists (id, text, memory_id) VALUES (?, ?, ?)",
+        (f"gist_{memory_id}", "derived summary", memory_id),
+    )
+    beam.conn.commit()
+
+
+def _gist_parent_ids(beam):
+    return {row[0] for row in beam.conn.execute("SELECT memory_id FROM gists")}
+
+
 def _require_vec(beam):
     if not bm._wm_vec_available(beam.conn):
         pytest.skip("sqlite-vec vec_working table unavailable")
@@ -84,6 +96,8 @@ def test_ttl_trim_removes_vectors_of_expired_rows(beam, monkeypatch):
     monkeypatch.setattr(bm, "WORKING_MEMORY_TTL_HOURS", 24)
     _add_row(beam, "expired", _stamp(hours=25), seed=1)
     _add_row(beam, "fresh", _stamp(minutes=1), seed=2)
+    _add_gist(beam, "expired")
+    _add_gist(beam, "fresh")
     assert len(_vec_rowids(beam)) == 2
 
     beam._trim_working_memory()
@@ -92,6 +106,7 @@ def test_ttl_trim_removes_vectors_of_expired_rows(beam, monkeypatch):
     assert set(survivors) == {"fresh"}
     assert _embedding_ids(beam) == {"fresh"}
     assert _vec_rowids(beam) == {survivors["fresh"]}
+    assert _gist_parent_ids(beam) == {"fresh"}
 
 
 def test_fallback_only_trim_removes_embeddings_of_trimmed_rows(tmp_path, monkeypatch):
@@ -119,6 +134,7 @@ def test_trim_keeps_fallback_vector_while_episodic_row_owns_the_id(beam, monkeyp
     monkeypatch.setattr(bm, "WORKING_MEMORY_MAX_ITEMS", 1)
     _add_row(beam, "shared", _stamp(minutes=30), seed=1)
     _add_row(beam, "newest", _stamp(minutes=1), seed=2)
+    _add_gist(beam, "shared")
     beam.conn.execute(
         "INSERT INTO episodic_memory(id, content, timestamp, session_id) VALUES (?, ?, ?, ?)",
         ("shared", "episodic copy", _stamp(minutes=30), "trim"),
@@ -131,8 +147,32 @@ def test_trim_keeps_fallback_vector_while_episodic_row_owns_the_id(beam, monkeyp
     survivors = _working_rowids(beam)
     assert set(survivors) == {"newest"}
     assert _embedding_ids(beam) == {"shared", "newest"}
+    assert _gist_parent_ids(beam) == {"shared"}
     if vec_on:
         assert _vec_rowids(beam) == {survivors["newest"]}
+
+
+def test_failed_gist_delete_rolls_back_trim(beam, monkeypatch):
+    _require_vec(beam)
+    monkeypatch.setattr(bm, "WORKING_MEMORY_MAX_ITEMS", 1)
+    _add_row(beam, "old", _stamp(minutes=30), seed=1)
+    _add_row(beam, "newest", _stamp(minutes=1), seed=2)
+    _add_gist(beam, "old")
+    before_vec = _vec_rowids(beam)
+    beam.conn.execute(
+        "CREATE TRIGGER fail_trim_gist BEFORE DELETE ON gists "
+        "BEGIN SELECT RAISE(ABORT, 'gist trim blocked'); END"
+    )
+    beam.conn.commit()
+
+    with pytest.raises(sqlite3.IntegrityError, match="gist trim blocked"):
+        beam._trim_working_memory()
+
+    assert not beam.conn.in_transaction
+    assert set(_working_rowids(beam)) == {"old", "newest"}
+    assert _embedding_ids(beam) == {"old", "newest"}
+    assert _vec_rowids(beam) == before_vec
+    assert _gist_parent_ids(beam) == {"old"}
 
 
 def test_failed_trim_rolls_back_vector_deletes(beam, monkeypatch):
