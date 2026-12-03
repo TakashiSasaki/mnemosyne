@@ -910,6 +910,69 @@ def _embed_query_cached(prefixed: str, _caps: tuple = (0, 0)) -> Optional[np.nda
     return vectors[0].astype(np.float32)
 
 
+def _document_chunks(text: str, prefix: str, char_limit: int, byte_limit: int) -> List[str]:
+    if not text:
+        return [prefix]
+    chars = char_limit - len(prefix)
+    octets = byte_limit - len(prefix.encode("utf-8"))
+    if (char_limit > 0 and chars < 1) or (byte_limit > 0 and octets < 1):
+        raise _EmbeddingPolicyError("embedding limits leave no room after the document prefix")
+    chunks = []
+    start = 0
+    while start < len(text):
+        end = start + chars if char_limit > 0 else len(text)
+        # A UTF-8 code point occupies at least one byte. Limiting the slice
+        # before encoding avoids repeatedly copying the rest of a long note.
+        if byte_limit > 0:
+            end = min(end, start + octets)
+        chunk = text[start:end]
+        if byte_limit > 0:
+            chunk = chunk.encode("utf-8")[:octets].decode("utf-8", "ignore")
+        if not chunk:
+            raise _EmbeddingPolicyError("embedding byte limit cannot fit the next document character")
+        chunks.append(prefix + chunk)
+        start += len(chunk)
+    return chunks
+
+
+def _embed_api_documents(texts: List[str], prefix: str, caps: tuple) -> np.ndarray:
+    batches = [_document_chunks(text, prefix, *caps) for text in texts]
+    for text, chunks in zip(texts, batches):
+        if len(chunks) > 1:
+            logger.info(
+                "embedding document split: model=%s bytes=%d chunks=%d",
+                _DEFAULT_MODEL, len(text.encode("utf-8")), len(chunks),
+            )
+    inputs = [chunk for chunks in batches for chunk in chunks]
+    # Bound the aggregate payload too. At the deployed 8191-byte cap, even
+    # high-token-density inputs stay below the API's total request budget.
+    vectors = []
+    for start in range(0, len(inputs), 16):
+        batch = inputs[start:start + 16]
+        vectors.extend(_ensure_api_vectors(_embed_api(batch), _effective_base_url(), len(batch)))
+
+    documents = []
+    start = 0
+    for chunks in batches:
+        end = start + len(chunks)
+        if len(chunks) == 1:
+            documents.append(vectors[start])
+        else:
+            # Retain a single vector per note in both existing indexes.
+            # Give every section a vote so a short final section is represented.
+            parts = np.stack(vectors[start:end])
+            norms = np.linalg.norm(parts, axis=1, keepdims=True)
+            if not np.isfinite(norms).all() or (norms == 0).any():
+                raise RuntimeError("embedding API returned an invalid document chunk norm")
+            centroid = np.mean(parts / norms, axis=0)
+            norm = np.linalg.norm(centroid)
+            if not np.isfinite(norm) or norm == 0:
+                raise RuntimeError("document chunk vectors did not produce a valid centroid")
+            documents.append(centroid / norm)
+        start = end
+    return np.stack(documents).astype(np.float32, copy=False)
+
+
 # (3) embed: apply DOC prefix to every text. Removed the single-text delegation to
 #     embed_query — that path stamped the query prefix onto stored documents.
 def embed(texts: List[str]) -> Optional[np.ndarray]:
@@ -919,16 +982,21 @@ def embed(texts: List[str]) -> Optional[np.ndarray]:
     if not texts:
         return None
     doc_prefix = _get_prefix("doc")
-    prefixed = [doc_prefix + t for t in texts]
 
     if _is_api_model(_DEFAULT_MODEL):
+        chunking = os.environ.get("MNEMOSYNE_EMBEDDING_CHUNK_DOCUMENTS", "").strip().lower()
+        if chunking in ("1", "true", "yes", "on"):
+            caps = _embedding_caps()
+            if max(caps) > 0:
+                return _embed_api_documents(texts, doc_prefix, caps)
+        prefixed = [doc_prefix + t for t in texts]
         result = _embed_api(prefixed)
         return _ensure_api_vectors(result, _effective_base_url(), len(prefixed))
 
     model = _get_model()
     if model is None or model == "api":
         return None
-    vectors = list(model.embed(prefixed))
+    vectors = list(model.embed([doc_prefix + t for t in texts]))
     return np.stack(vectors).astype(np.float32)
 
 

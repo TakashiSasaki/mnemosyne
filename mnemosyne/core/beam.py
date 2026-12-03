@@ -6417,6 +6417,11 @@ class BeamMemory:
             if _embeddings.available():
                 try:
                     vec = _embeddings.embed([content])
+                except Exception as exc:
+                    logger.warning(
+                        "remember: embedding generation failed for '%s' (%s)", memory_id, type(exc).__name__,
+                    )
+                else:
                     # Match remember_batch()'s two non-fatal failure modes:
                     # None return and length mismatch. Pre-fix both were
                     # silent no-ops here, so vector recall silently lost rows
@@ -6434,12 +6439,12 @@ class BeamMemory:
                             len(vec),
                         )
                     else:
-                        _store_working_embedding(self.conn, memory_id, vec[0])
-                except Exception as exc:
-                    logger.warning(
-                        "remember: embedding storage failed for '%s' (%s): %s",
-                        memory_id, type(exc).__name__, exc,
-                    )
+                        try:
+                            _store_working_embedding(self.conn, memory_id, vec[0])
+                        except Exception as exc:
+                            logger.warning(
+                                "remember: embedding index write failed for '%s' (%s)", memory_id, type(exc).__name__,
+                            )
 
             # Auto-generate temporal triple
             self._add_temporal_triple(
