@@ -13,6 +13,8 @@ import (
 	"testing"
 	"time"
 	"unicode/utf8"
+
+	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
 type mnemosyneFixture struct {
@@ -652,6 +654,27 @@ func TestUnifySharedToDefaultBank(t *testing.T) {
 	t.Cleanup(func() { _ = b.Close() })
 	s := httptest.NewServer(b.Handler())
 	t.Cleanup(s.Close)
+
+	// 0. initialize returns unifiedDefaultInstructions and cleaned descriptions.
+	client := mcp.NewClient(&mcp.Implementation{Name: "test", Version: "1.0"}, nil)
+	cs, err := client.Connect(context.Background(), &mcp.StreamableClientTransport{Endpoint: s.URL + "/mcp"}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cs.Close()
+	if instr := cs.InitializeResult().Instructions; !strings.Contains(instr, "Single shared bank:") || !strings.Contains(instr, "Inflow routes:") {
+		t.Fatalf("expected unifiedDefaultInstructions in initialize, got: %q", instr)
+	}
+	_, listResp, _ := rpc(t, s.URL, "tools/list", map[string]any{})
+	for _, raw := range rpcResult(t, listResp)["tools"].([]any) {
+		tm := raw.(map[string]any)
+		if tm["name"] == "mnemosyne_shared_remember" {
+			desc, _ := tm["description"].(string)
+			if strings.Contains(desc, "stay private") || !strings.Contains(desc, "unified 'default' bank") {
+				t.Fatalf("unexpected mnemosyne_shared_remember description: %q", desc)
+			}
+		}
+	}
 
 	// 1. Keyed mnemosyne_shared_remember writes into default bank via mnemosyne_remember.
 	res1 := callToolJSON(t, s.URL, "mnemosyne_shared_remember", map[string]any{

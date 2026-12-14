@@ -91,9 +91,18 @@ func normalizeAgentName(raw string) string {
 }
 
 const (
-	metadataPayloadOnlyNote = "Stored as payload only; NOT embedded, FTS-indexed, or searchable/filterable via recall. Include any searchable keywords, tags, project names, or identifiers in `content` as well."
-	recallMetadataNote      = "Does not filter or match on `metadata` fields. For structured key/slot or graph lookups, use `mnemosyne_recall_canonical`, `mnemosyne_triple_query`, or `mnemosyne_shared_get`."
-	defaultBankGuidance     = "Shared default bank policy: All agents share the 'default' bank on this server. Omit 'bank' (or pass 'default') for all normal reads and writes; only pass a different bank name when the user explicitly requests an isolated tenant bank."
+	metadataPayloadOnlyNote    = "Stored as payload only; NOT embedded, FTS-indexed, or searchable/filterable via recall. Include any searchable keywords, tags, project names, or identifiers in `content` as well."
+	recallMetadataNote         = "Does not filter or match on `metadata` fields. For structured key/slot or graph lookups, use `mnemosyne_recall_canonical`, `mnemosyne_triple_query`, or `mnemosyne_shared_get`."
+	defaultBankGuidance        = "Shared default bank policy: All agents share the 'default' bank on this server. Omit 'bank' (or pass 'default') for all normal reads and writes; only pass a different bank name when the user explicitly requests an isolated tenant bank."
+	unifiedDefaultInstructions = "Mnemosyne is the shared persistent memory server for all agents on this host.\n" +
+		"- Single shared bank: All agents share the 'default' bank. Omit 'bank' (or pass 'default') for all normal reads and writes; only pass a different bank name when the user explicitly requests an isolated tenant bank.\n" +
+		"- Unified shared tools: mnemosyne_shared_* tools are unified into the 'default' bank. Prefer mnemosyne_remember / mnemosyne_recall (or mnemosyne_recall_full) for normal memories; use mnemosyne_shared_remember(key=...) when you need key-based idempotent revisions.\n" +
+		"- Inflow routes:\n" +
+		"  1) Working memory (mnemosyne_remember / mnemosyne_shared_remember): durable notes, findings, handoffs, and preferences. Pass extract=True on high-value facts to also extract SPO knowledge-graph triples via LLM.\n" +
+		"  2) Direct structured facts: mnemosyne_remember_canonical for single-value constant/identity slots; mnemosyne_triple_add for temporal (subject, predicate, object) graph edges.\n" +
+		"  3) Ephemeral notes: mnemosyne_scratchpad_write for temporary session-only scratch notes.\n" +
+		"- Attribution: Include [written_by: <agent> @ YYYY-MM-DD] (or [updated_by: ...]) in content and metadata.written_by on writes.\n" +
+		"- Full recall: mnemosyne_recall_full returns untruncated content; if using mnemosyne_recall, follow up with mnemosyne_get when truncated=true."
 )
 
 // adjustToolDefinition updates upstream tool descriptions and schemas to document
@@ -102,22 +111,23 @@ func adjustToolDefinition(tool *mcp.Tool, lim behaviorLimits) {
 	adjustDefaultBankSchema(&tool.InputSchema)
 	switch tool.Name {
 	case "mnemosyne_shared_remember":
-		if lim.MaxSharedWriteChars > 0 {
+		if lim.UnifySharedToDefault {
+			tool.Description = "Store a shared memory in the unified 'default' bank, with optional 'key'-based idempotent revisions (revision_status: 'created' | 'unchanged' | 'updated') and optimistic concurrency ('expected_version' / 'expected_memory_id'). Prefer mnemosyne_remember for normal memories; use mnemosyne_shared_remember when you need 'key'-based upserts or a 'Surface <kind>: ' prefix."
+			if lim.MaxSharedWriteChars > 0 {
+				tool.Description += fmt.Sprintf(" Note: Effective content is limited to <= %d characters (including the 'Surface <kind>: ' prefix); over-length or invalid writes return isError=true with machine-readable error_code. Read back in one call via mnemosyne_shared_get (by memory_id or key).", lim.MaxSharedWriteChars)
+			}
+		} else if lim.MaxSharedWriteChars > 0 {
 			tool.Description = strings.TrimSpace(tool.Description) +
 				fmt.Sprintf(" Note: New shared memories are limited to <= %d effective characters (including the 'Surface <kind>: ' prefix); over-length or invalid writes return isError=true with machine-readable error_code. Pass optional 'key' for idempotent shared rule revisions (revision_status: 'created' | 'unchanged' | 'updated') and 'expected_version' / 'expected_memory_id' for conflict detection. Read back in one call via mnemosyne_shared_get (by memory_id or key). Reads via mnemosyne_shared_recall return full untruncated content (up to %d characters).", lim.MaxSharedWriteChars, lim.RecallCap)
-		}
-		if lim.UnifySharedToDefault {
-			tool.Description = strings.TrimSpace(tool.Description) +
-				" Unified bank mode: writes directly to the shared 'default' bank (prefer mnemosyne_remember for normal memories; use mnemosyne_shared_remember when you need 'key'-based idempotent revisions)."
 		}
 		adjustSharedRememberSchema(&tool.InputSchema)
 		relaxMetadataSchema(&tool.InputSchema)
 	case "mnemosyne_shared_recall":
-		tool.Description = strings.TrimSpace(tool.Description) +
-			fmt.Sprintf(" Note: Returns full untruncated content up to %d characters (indicated by content_length and truncated fields). Multi-word queries use hybrid re-ranking and automatic token fallback when the upstream lexical gate returns 0 hits. To fetch a known shared memory directly without search, call mnemosyne_shared_get(memory_id='sf_...') or mnemosyne_shared_get(key='...'). %s", lim.RecallCap, recallMetadataNote)
 		if lim.UnifySharedToDefault {
+			tool.Description = fmt.Sprintf("Search the unified 'default' bank (equivalent to mnemosyne_recall). Returns full untruncated content up to %d characters (indicated by content_length and truncated fields). Multi-word queries use hybrid re-ranking and automatic token fallback when the upstream lexical gate returns 0 hits. To fetch a known memory directly without search, call mnemosyne_get(memory_id='...') or mnemosyne_shared_get(key='...'). %s", lim.RecallCap, recallMetadataNote)
+		} else {
 			tool.Description = strings.TrimSpace(tool.Description) +
-				" Unified bank mode: searches the unified 'default' bank directly (equivalent to mnemosyne_recall)."
+				fmt.Sprintf(" Note: Returns full untruncated content up to %d characters (indicated by content_length and truncated fields). Multi-word queries use hybrid re-ranking and automatic token fallback when the upstream lexical gate returns 0 hits. To fetch a known shared memory directly without search, call mnemosyne_shared_get(memory_id='sf_...') or mnemosyne_shared_get(key='...'). %s", lim.RecallCap, recallMetadataNote)
 		}
 	case "mnemosyne_shared_forget", "mnemosyne_shared_stats":
 		if lim.UnifySharedToDefault {
@@ -125,8 +135,13 @@ func adjustToolDefinition(tool *mcp.Tool, lim behaviorLimits) {
 				" Unified bank mode: operates directly on the unified 'default' bank."
 		}
 	case "mnemosyne_get":
-		tool.Description = strings.TrimSpace(tool.Description) +
-			" Note: Supports both private bank IDs and shared surface IDs ('sf_...' or store='surface', or via mnemosyne_shared_get) with strict store isolation."
+		if lim.UnifySharedToDefault {
+			tool.Description = strings.TrimSpace(tool.Description) +
+				" Note: Reads from the unified 'default' bank (also supports 'key' lookup for keyed revisions)."
+		} else {
+			tool.Description = strings.TrimSpace(tool.Description) +
+				" Note: Supports both private bank IDs and shared surface IDs ('sf_...' or store='surface', or via mnemosyne_shared_get) with strict store isolation."
+		}
 		adjustGetSchema(&tool.InputSchema)
 	case "mnemosyne_recall":
 		tool.Description = strings.TrimSpace(tool.Description) +
@@ -151,6 +166,9 @@ func adjustToolDefinition(tool *mcp.Tool, lim behaviorLimits) {
 				fmt.Sprintf(" Note: Updated content is capped at <= %d characters.", lim.MaxWriteChars)
 		}
 	case "mnemosyne_remember_canonical":
+		if lim.UnifySharedToDefault {
+			tool.Description = strings.ReplaceAll(tool.Description, "Scoped privately to this profile.", "Stored in the active bank (shared 'default' bank by default).")
+		}
 		if lim.MaxWriteChars > 0 {
 			tool.Description = strings.TrimSpace(tool.Description) +
 				fmt.Sprintf(" Note: Canonical body is capped at <= %d characters.", lim.MaxWriteChars)

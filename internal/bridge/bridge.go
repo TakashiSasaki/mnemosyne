@@ -196,6 +196,10 @@ func New(ctx context.Context, cfg Config) (_ *Bridge, err error) {
 	if info.Capabilities.Prompts != nil {
 		caps.Prompts = &mcp.PromptCapabilities{}
 	}
+	serverInstructions := info.Instructions
+	if cfg.UnifySharedToDefault {
+		serverInstructions = unifiedDefaultInstructions
+	}
 	b.server = mcp.NewServer(&mcp.Implementation{
 		Name:       cfg.ServerName,
 		Title:      cfg.ServerTitle,
@@ -203,7 +207,7 @@ func New(ctx context.Context, cfg Config) (_ *Bridge, err error) {
 		Icons:      cfg.ServerIcons,
 		Version:    cfg.Version,
 	}, &mcp.ServerOptions{
-		Instructions: info.Instructions,
+		Instructions: serverInstructions,
 		Capabilities: caps,
 		Logger:       cfg.Logger,
 	})
