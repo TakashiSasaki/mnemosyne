@@ -196,6 +196,7 @@ func New(ctx context.Context, cfg Config) (_ *Bridge, err error) {
 	if info.Capabilities.Prompts != nil {
 		caps.Prompts = &mcp.PromptCapabilities{}
 	}
+	caps.Resources = &mcp.ResourceCapabilities{}
 	serverInstructions := info.Instructions
 	if cfg.UnifySharedToDefault {
 		serverInstructions = unifiedDefaultInstructions
@@ -214,6 +215,7 @@ func New(ctx context.Context, cfg Config) (_ *Bridge, err error) {
 	if cfg.MaintenanceLock != "" {
 		b.server.AddReceivingMiddleware(maintenanceGate(cfg.MaintenanceLock, cfg.RequestTimeout, cfg.Logger))
 	}
+	b.registerGuideResource()
 	var recallSchema json.RawMessage
 	if caps.Tools != nil {
 		seen := map[string]bool{}

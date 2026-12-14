@@ -102,7 +102,8 @@ const (
 		"  2) Direct structured facts: mnemosyne_remember_canonical for single-value constant/identity slots; mnemosyne_triple_add for temporal (subject, predicate, object) graph edges.\n" +
 		"  3) Ephemeral notes: mnemosyne_scratchpad_write for temporary session-only scratch notes.\n" +
 		"- Attribution: Include [written_by: <agent> @ YYYY-MM-DD] (or [updated_by: ...]) in content and metadata.written_by on writes.\n" +
-		"- Full recall: mnemosyne_recall_full returns untruncated content; if using mnemosyne_recall, follow up with mnemosyne_get when truncated=true."
+		"- Full recall: mnemosyne_recall_full returns untruncated content; if using mnemosyne_recall, follow up with mnemosyne_get when truncated=true.\n" +
+		"- Detailed guide: Read MCP resource mnemosyne://guide/usage for the full operational guide."
 )
 
 // adjustToolDefinition updates upstream tool descriptions and schemas to document

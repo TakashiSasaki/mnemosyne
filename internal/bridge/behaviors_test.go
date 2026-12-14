@@ -665,6 +665,26 @@ func TestUnifySharedToDefaultBank(t *testing.T) {
 	if instr := cs.InitializeResult().Instructions; !strings.Contains(instr, "Single shared bank:") || !strings.Contains(instr, "Inflow routes:") {
 		t.Fatalf("expected unifiedDefaultInstructions in initialize, got: %q", instr)
 	}
+	resList, err := cs.ListResources(context.Background(), nil)
+	if err != nil {
+		t.Fatalf("ListResources failed: %v", err)
+	}
+	foundGuide := false
+	for _, r := range resList.Resources {
+		if r.URI == mnemosyneUsageGuideURI {
+			foundGuide = true
+		}
+	}
+	if !foundGuide {
+		t.Fatalf("expected %s in ListResources, got %#v", mnemosyneUsageGuideURI, resList.Resources)
+	}
+	guideRes, err := cs.ReadResource(context.Background(), &mcp.ReadResourceParams{URI: mnemosyneUsageGuideURI})
+	if err != nil {
+		t.Fatalf("ReadResource failed: %v", err)
+	}
+	if len(guideRes.Contents) != 1 || !strings.Contains(guideRes.Contents[0].Text, "Single Shared Bank Policy") {
+		t.Fatalf("unexpected ReadResource contents: %#v", guideRes.Contents)
+	}
 	_, listResp, _ := rpc(t, s.URL, "tools/list", map[string]any{})
 	for _, raw := range rpcResult(t, listResp)["tools"].([]any) {
 		tm := raw.(map[string]any)
