@@ -631,6 +631,7 @@ func TestDefaultBankSchemaGuidanceAndWarningLog(t *testing.T) {
 
 func TestUnifySharedToDefaultBank(t *testing.T) {
 	mf := newMnemosyneFixture(t)
+	tmpDir := t.TempDir()
 	b, err := New(context.Background(), Config{
 		BackendURL:           mf.server.URL + "/mcp",
 		ServerName:           "mnemosyne",
@@ -641,6 +642,7 @@ func TestUnifySharedToDefaultBank(t *testing.T) {
 		MaxWriteChars:        2000,
 		MaxSharedWriteChars:  1000,
 		DefaultAuthor:        "agy",
+		SharedDBPath:         tmpDir + "/shared.db",
 		UnifySharedToDefault: true,
 		Logger:               slog.New(slog.NewTextHandler(io.Discard, nil)),
 	})

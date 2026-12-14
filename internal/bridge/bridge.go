@@ -158,6 +158,11 @@ func New(ctx context.Context, cfg Config) (_ *Bridge, err error) {
 		_ = session.closeWithin(startup)
 		return nil, fmt.Errorf("initialize shared store: %w", err)
 	}
+	if cfg.UnifySharedToDefault {
+		shStore.pathMu.Lock()
+		shStore.sharedDBPath = ""
+		shStore.pathMu.Unlock()
+	}
 	b := &Bridge{
 		sharedStore:          shStore,
 		timeout:              cfg.RequestTimeout,
