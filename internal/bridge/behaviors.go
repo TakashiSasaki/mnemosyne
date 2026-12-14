@@ -97,10 +97,11 @@ const (
 	unifiedDefaultInstructions = "Mnemosyne is the shared persistent memory server for all agents on this host.\n" +
 		"- Single shared bank: All agents share the 'default' bank. Omit 'bank' (or pass 'default') for all normal reads and writes; only pass a different bank name when the user explicitly requests an isolated tenant bank.\n" +
 		"- Unified shared tools: mnemosyne_shared_* tools are unified into the 'default' bank. Prefer mnemosyne_remember / mnemosyne_recall (or mnemosyne_recall_full) for normal memories; use mnemosyne_shared_remember(key=...) when you need key-based idempotent revisions.\n" +
-		"- Inflow routes:\n" +
-		"  1) Working memory (mnemosyne_remember / mnemosyne_shared_remember): durable notes, findings, handoffs, and preferences. Pass extract=True on high-value facts to also extract SPO knowledge-graph triples via LLM.\n" +
-		"  2) Direct structured facts: mnemosyne_remember_canonical for single-value constant/identity slots; mnemosyne_triple_add for temporal (subject, predicate, object) graph edges.\n" +
+		"- Inflow routes & extraction guidance:\n" +
+		"  1) Working memory (mnemosyne_remember / mnemosyne_shared_remember): durable notes, findings, handoffs, and preferences. Background regex extraction rarely extracts Japanese facts/triples; pass extract=True (LLM extraction) for high-value decisions/relationships, and leave extract=False for routine logs to save latency/cost.\n" +
+		"  2) Direct structured facts (zero-LLM, deterministic): mnemosyne_remember_canonical for single-value constant/identity slots; mnemosyne_triple_add for temporal (subject, predicate, object) graph edges.\n" +
 		"  3) Ephemeral notes: mnemosyne_scratchpad_write for temporary session-only scratch notes.\n" +
+		"- Identifiers & metadata: Metadata is NOT indexed for search; always include searchable IDs, commit SHAs, hashes, and URLs inside 'content'.\n" +
 		"- Attribution: Include [written_by: <agent> @ YYYY-MM-DD] (or [updated_by: ...]) in content and metadata.written_by on writes.\n" +
 		"- Full recall: mnemosyne_recall_full returns untruncated content; if using mnemosyne_recall, follow up with mnemosyne_get when truncated=true.\n" +
 		"- Detailed guide: Read MCP resource mnemosyne://guide/usage for the full operational guide."

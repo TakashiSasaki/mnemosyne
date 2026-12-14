@@ -662,7 +662,7 @@ func TestUnifySharedToDefaultBank(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer cs.Close()
-	if instr := cs.InitializeResult().Instructions; !strings.Contains(instr, "Single shared bank:") || !strings.Contains(instr, "Inflow routes:") {
+	if instr := cs.InitializeResult().Instructions; !strings.Contains(instr, "Single shared bank:") || !strings.Contains(instr, "Inflow routes & extraction guidance:") || !strings.Contains(instr, "Identifiers & metadata:") {
 		t.Fatalf("expected unifiedDefaultInstructions in initialize, got: %q", instr)
 	}
 	resList, err := cs.ListResources(context.Background(), nil)

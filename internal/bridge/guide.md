@@ -12,21 +12,21 @@ This Mnemosyne MCP server serves persistent cross-session and cross-agent memory
 
 1. **Working Memory (`mnemosyne_remember`, `mnemosyne_shared_remember`, `mnemosyne_batch`)**:
    - Use for durable facts, findings, preferences, handoffs, and troubleshooting notes.
-   - Pass `extract=True` on high-value facts to also extract `(subject, predicate, object)` knowledge-graph triples via LLM.
+   - **When to use `extract=True` (LLM extraction)**: Default background regex extraction (`extract=False`) mainly captures dates/versions and simple English SVO patterns; it rarely extracts structured facts or triples from Japanese prose. Pass `extract=True` on high-value decisions, architecture facts, or relationships you want in the knowledge graph (`triples`), and keep `extract=False` for routine work logs to avoid extra LLM latency and cost.
    - Pass `key="<stable-key>"` to `mnemosyne_shared_remember` for idempotent single-active-revision rules (`expected_version` / `expected_memory_id` for optimistic concurrency).
    - Set `veracity` accurately (`stated` for user assertions, `tool` for verified tool/command output, `inferred` for derived conclusions).
-2. **Direct Structured Facts**:
-   - `mnemosyne_remember_canonical`: Single-source-of-truth identity/constant `(category, name)` slots that must not contradict themselves over time.
-   - `mnemosyne_triple_add`: Temporal `(subject, predicate, object)` knowledge-graph edges with `valid_from` / `valid_until`.
+2. **Direct Structured Facts (Deterministic, Zero-LLM)**:
+   - `mnemosyne_remember_canonical`: Single-source-of-truth identity/constant `(category, name)` slots that must not contradict themselves over time (does not decay or get compressed by `sleep`).
+   - `mnemosyne_triple_add`: Temporal `(subject, predicate, object)` knowledge-graph edges with `valid_from` / `valid_until` and optional `source` provenance label.
 3. **Ephemeral Scratchpad (`mnemosyne_scratchpad_write`)**:
    - Temporary session-only working notes not intended for long-term consolidation.
 
-## 3. Querying Memories Completely
+## 3. Querying Memories & Recording Identifiers
 
 - **Avoid truncation**: Prefer `mnemosyne_recall_full` to retrieve full untruncated content in one call. When using `mnemosyne_recall`, follow up with `mnemosyne_get(memory_id=...)` if `truncated=true`.
 - **Structured lookups**: Use `mnemosyne_shared_get(key=...)` for keyed revisions, `mnemosyne_recall_canonical` for canonical slots, and `mnemosyne_triple_query` / `mnemosyne_graph_query` for knowledge graph queries.
 - **Query phrasing**: In hybrid recall, prefer space-separated technical keywords, identifiers, service names, or hostnames rather than particle-heavy full sentences.
-- **`metadata` is payload-only**: Metadata is not embedded or FTS-indexed; include searchable keywords in `content`.
+- **Identifiers & `metadata`**: `metadata` is payload-only (NOT embedded or FTS-indexed). Always include searchable identifiers—commit SHAs, SHA-256 hashes, UUIDs, URLs, ticket IDs—directly inside `content` (and optionally in `canonical` / `triples` when querying a single current value).
 
 ## 4. Attribution & Non-Destructive Updates
 
