@@ -1,6 +1,7 @@
 package bridge
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"io"
@@ -567,5 +568,63 @@ func TestMetadataPayloadOnlyAndRecallDescriptions(t *testing.T) {
 		if !strings.Contains(desc, recallMetadataNote) {
 			t.Fatalf("%s description missing recall metadata note: %q", name, desc)
 		}
+	}
+}
+
+func TestDefaultBankSchemaGuidanceAndWarningLog(t *testing.T) {
+	mf := newMnemosyneFixture(t)
+	var logBuf bytes.Buffer
+	b, err := New(context.Background(), Config{
+		BackendURL:          mf.server.URL + "/mcp",
+		ServerName:          "mnemosyne",
+		Version:             "0.1.0+test",
+		RequestTimeout:      5 * time.Second,
+		ProbeTimeout:        2 * time.Second,
+		KeepAliveInterval:   time.Hour,
+		MaxWriteChars:       2000,
+		MaxSharedWriteChars: 1000,
+		DefaultAuthor:       "agy",
+		Logger:              slog.New(slog.NewTextHandler(&logBuf, nil)),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = b.Close() })
+	s := httptest.NewServer(b.Handler())
+	t.Cleanup(s.Close)
+
+	_, listResp, _ := rpc(t, s.URL, "tools/list", map[string]any{})
+	tools := rpcResult(t, listResp)["tools"].([]any)
+	toolMap := map[string]map[string]any{}
+	for _, raw := range tools {
+		tm := raw.(map[string]any)
+		toolMap[tm["name"].(string)] = tm
+	}
+
+	for _, name := range []string{"mnemosyne_remember", "mnemosyne_recall", "mnemosyne_recall_full", "mnemosyne_get", "mnemosyne_stats"} {
+		tm := toolMap[name]
+		if tm == nil {
+			t.Fatalf("missing tool %s", name)
+		}
+		props := tm["inputSchema"].(map[string]any)["properties"].(map[string]any)
+		bankDesc, _ := props["bank"].(map[string]any)["description"].(string)
+		if !strings.Contains(bankDesc, defaultBankGuidance) {
+			t.Fatalf("%s bank description missing defaultBankGuidance: %q", name, bankDesc)
+		}
+		if name == "mnemosyne_get" && !strings.Contains(bankDesc, "bank='surface'") {
+			t.Fatalf("mnemosyne_get bank description lost surface routing note: %q", bankDesc)
+		}
+	}
+
+	// Non-default bank should still succeed (not blocked) while logging a warning.
+	out := callToolJSON(t, s.URL, "mnemosyne_remember", map[string]any{
+		"content": "isolated bank test [written_by: agy @ 2026-12-14]",
+		"bank":    "custom_isolated",
+	})
+	if out["status"] != "stored" {
+		t.Fatalf("expected non-default bank call to succeed, got %#v", out)
+	}
+	if !strings.Contains(logBuf.String(), "non-default memory bank requested") || !strings.Contains(logBuf.String(), "custom_isolated") {
+		t.Fatalf("expected warning log for non-default bank, got: %s", logBuf.String())
 	}
 }

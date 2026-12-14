@@ -92,11 +92,13 @@ func normalizeAgentName(raw string) string {
 const (
 	metadataPayloadOnlyNote = "Stored as payload only; NOT embedded, FTS-indexed, or searchable/filterable via recall. Include any searchable keywords, tags, project names, or identifiers in `content` as well."
 	recallMetadataNote      = "Does not filter or match on `metadata` fields. For structured key/slot or graph lookups, use `mnemosyne_recall_canonical`, `mnemosyne_triple_query`, or `mnemosyne_shared_get`."
+	defaultBankGuidance     = "Shared default bank policy: All agents share the 'default' bank on this server. Omit 'bank' (or pass 'default') for all normal reads and writes; only pass a different bank name when the user explicitly requests an isolated tenant bank."
 )
 
 // adjustToolDefinition updates upstream tool descriptions and schemas to document
 // caps, full-text recall behavior, enums, retrieval tools, and accept array/object metadata cleanly.
 func adjustToolDefinition(tool *mcp.Tool, lim behaviorLimits) {
+	adjustDefaultBankSchema(&tool.InputSchema)
 	switch tool.Name {
 	case "mnemosyne_shared_remember":
 		if lim.MaxSharedWriteChars > 0 {
@@ -145,6 +147,31 @@ func adjustToolDefinition(tool *mcp.Tool, lim behaviorLimits) {
 	}
 }
 
+func adjustDefaultBankSchema(rawSchema *any) {
+	raw, ok := (*rawSchema).(json.RawMessage)
+	if !ok || len(raw) == 0 {
+		return
+	}
+	var schema map[string]any
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.UseNumber()
+	if err := dec.Decode(&schema); err != nil {
+		return
+	}
+	props, ok := schema["properties"].(map[string]any)
+	if !ok {
+		return
+	}
+	bankProp, ok := props["bank"].(map[string]any)
+	if !ok {
+		return
+	}
+	bankProp["description"] = defaultBankGuidance
+	if updated, err := json.Marshal(schema); err == nil {
+		*rawSchema = json.RawMessage(updated)
+	}
+}
+
 func relaxMetadataSchema(rawSchema *any) {
 	raw, ok := (*rawSchema).(json.RawMessage)
 	if !ok || len(raw) == 0 {
@@ -182,6 +209,11 @@ func buildRecallFullTool(recallSchema json.RawMessage) *mcp.Tool {
 	schema := recallSchema
 	if len(schema) == 0 {
 		schema = json.RawMessage(`{"type":"object","properties":{"query":{"type":"string","description":"Search query"},"limit":{"type":"integer","default":5},"bank":{"type":"string"}},"required":["query"]}`)
+	}
+	var rawAny any = schema
+	adjustDefaultBankSchema(&rawAny)
+	if adjusted, ok := rawAny.(json.RawMessage); ok && len(adjusted) > 0 {
+		schema = adjusted
 	}
 	readOnly := true
 	openWorld := false
