@@ -628,3 +628,89 @@ func TestDefaultBankSchemaGuidanceAndWarningLog(t *testing.T) {
 		t.Fatalf("expected warning log for non-default bank, got: %s", logBuf.String())
 	}
 }
+
+func TestUnifySharedToDefaultBank(t *testing.T) {
+	mf := newMnemosyneFixture(t)
+	b, err := New(context.Background(), Config{
+		BackendURL:           mf.server.URL + "/mcp",
+		ServerName:           "mnemosyne",
+		Version:              "0.1.0+test",
+		RequestTimeout:       5 * time.Second,
+		ProbeTimeout:         2 * time.Second,
+		KeepAliveInterval:    time.Hour,
+		MaxWriteChars:        2000,
+		MaxSharedWriteChars:  1000,
+		DefaultAuthor:        "agy",
+		UnifySharedToDefault: true,
+		Logger:               slog.New(slog.NewTextHandler(io.Discard, nil)),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = b.Close() })
+	s := httptest.NewServer(b.Handler())
+	t.Cleanup(s.Close)
+
+	// 1. Keyed mnemosyne_shared_remember writes into default bank via mnemosyne_remember.
+	res1 := callToolJSON(t, s.URL, "mnemosyne_shared_remember", map[string]any{
+		"content":    "Unified default rule v1",
+		"kind":       "meta",
+		"key":        "policy:test:unify",
+		"importance": 0.9,
+		"veracity":   "stated",
+	})
+	if res1["status"] != "stored_shared" || res1["store"] != "default" || res1["revision_status"] != "created" {
+		t.Fatalf("unexpected keyed shared_remember result: %#v", res1)
+	}
+	id1, _ := res1["memory_id"].(string)
+	mf.mu.Lock()
+	if len(mf.sharedStored) != 0 {
+		t.Fatalf("expected 0 writes to upstream shared surface, got %d", len(mf.sharedStored))
+	}
+	if mf.lastArgs["mnemosyne_remember"]["bank"] != "default" {
+		t.Fatalf("expected mnemosyne_remember bank='default', got %#v", mf.lastArgs["mnemosyne_remember"])
+	}
+	mf.mu.Unlock()
+
+	// 2. Updating same key supersedes old default-bank memory and keeps version=2.
+	res2 := callToolJSON(t, s.URL, "mnemosyne_shared_remember", map[string]any{
+		"content": "Unified default rule v2",
+		"kind":    "meta",
+		"key":     "policy:test:unify",
+	})
+	if res2["revision_status"] != "updated" || res2["version"] != float64(2) {
+		t.Fatalf("expected updated v2, got %#v", res2)
+	}
+	id2, _ := res2["memory_id"].(string)
+
+	// 3. mnemosyne_shared_get by key and by memory_id both succeed.
+	byKey := callToolJSON(t, s.URL, "mnemosyne_shared_get", map[string]any{"key": "policy:test:unify"})
+	if byKey["memory_id"] != id2 || byKey["version"] != float64(2) {
+		t.Fatalf("unexpected shared_get by key: %#v", byKey)
+	}
+	_ = callToolJSON(t, s.URL, "mnemosyne_shared_get", map[string]any{"memory_id": id1})
+	mf.mu.Lock()
+	if mf.lastArgs["mnemosyne_get"]["bank"] != "default" || mf.lastArgs["mnemosyne_get"]["memory_id"] != id1 {
+		t.Fatalf("expected mnemosyne_shared_get by ID to route to mnemosyne_get(default), got %#v", mf.lastArgs["mnemosyne_get"])
+	}
+	mf.mu.Unlock()
+
+	// 4. mnemosyne_shared_recall searches default bank.
+	rec := callToolJSON(t, s.URL, "mnemosyne_shared_recall", map[string]any{"query": "Unified default rule v2"})
+	if rec["bank"] != "default" {
+		t.Fatalf("expected shared_recall to route to default bank, got %#v", rec)
+	}
+	mf.mu.Lock()
+	if mf.lastArgs["mnemosyne_recall"]["bank"] != "default" {
+		t.Fatalf("expected mnemosyne_recall bank='default', got %#v", mf.lastArgs["mnemosyne_recall"])
+	}
+	mf.mu.Unlock()
+
+	// 5. mnemosyne_get(store='surface') routes to default bank.
+	_ = callToolJSON(t, s.URL, "mnemosyne_get", map[string]any{"memory_id": id1, "store": "surface"})
+	mf.mu.Lock()
+	if mf.lastArgs["mnemosyne_get"]["bank"] != "default" || mf.lastArgs["mnemosyne_get"]["memory_id"] != id1 {
+		t.Fatalf("expected mnemosyne_get(store='surface') to route to default bank, got %#v", mf.lastArgs["mnemosyne_get"])
+	}
+	mf.mu.Unlock()
+}

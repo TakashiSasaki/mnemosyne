@@ -374,13 +374,39 @@ func (b *Bridge) callSharedGet(ctx context.Context, req *mcp.CallToolRequest) (*
 			"either memory_id (e.g. 'sf_...') or key is required", false, nil), nil
 	}
 
+	if b.unifySharedToDefault && keyVal == "" {
+		getArgs, _ := json.Marshal(map[string]any{"memory_id": memID, "bank": "default"})
+		rawResp, callErr := b.backend.call(ctx, "tools/call", "mnemosyne_get", &mcp.CallToolParams{
+			Name:      "mnemosyne_get",
+			Arguments: json.RawMessage(getArgs),
+			Meta:      legacyMeta(req.Params.Meta),
+		})
+		if callErr != nil {
+			var oc string
+			res, hErr := b.handleBackendCallError(ctx, callErr, &oc)
+			outcome = oc
+			return res, hErr
+		}
+		res, decErr := b.decodeToolResult("mnemosyne_get", rawResp)
+		if decErr != nil {
+			outcome = "rpc_error"
+			return nil, decErr
+		}
+		if res.IsError {
+			outcome = "tool_error"
+		}
+		return res, nil
+	}
+
 	if b.sharedStore == nil {
 		outcome = "tool_error"
 		return structuredRejectionResult("mnemosyne_shared_get", "error", "SHARED_STORE_UNAVAILABLE", "",
 			"shared surface store is not configured", false, nil), nil
 	}
 
-	b.ensureSharedDBDiscovered(ctx)
+	if !b.unifySharedToDefault {
+		b.ensureSharedDBDiscovered(ctx)
+	}
 
 	var (
 		payload map[string]any
@@ -467,12 +493,32 @@ func (b *Bridge) interceptGetIfShared(ctx context.Context, rawArgs json.RawMessa
 		return nil, false
 	}
 
+	if b.unifySharedToDefault && keyVal == "" {
+		getArgs, _ := json.Marshal(map[string]any{"memory_id": memID, "bank": "default"})
+		rawResp, callErr := b.backend.call(ctx, "tools/call", "mnemosyne_get", &mcp.CallToolParams{
+			Name:      "mnemosyne_get",
+			Arguments: json.RawMessage(getArgs),
+		})
+		if callErr != nil {
+			var oc string
+			res, _ := b.handleBackendCallError(ctx, callErr, &oc)
+			return res, true
+		}
+		res, decErr := b.decodeToolResult("mnemosyne_get", rawResp)
+		if decErr != nil {
+			return structuredRejectionResult("mnemosyne_get", "error", "BACKEND_DECODE_ERROR", "", decErr.Error(), false, nil), true
+		}
+		return res, true
+	}
+
 	if b.sharedStore == nil {
 		return structuredRejectionResult("mnemosyne_get", "error", "SHARED_STORE_UNAVAILABLE", "",
 			"shared surface store is not configured", false, nil), true
 	}
 
-	b.ensureSharedDBDiscovered(ctx)
+	if !b.unifySharedToDefault {
+		b.ensureSharedDBDiscovered(ctx)
+	}
 
 	var (
 		payload map[string]any
@@ -523,7 +569,18 @@ func (b *Bridge) ensureSharedDBDiscovered(ctx context.Context) {
 }
 
 func (b *Bridge) callUpstreamSharedForget(ctx context.Context, memoryID string) {
-	if b == nil || b.backend == nil || !b.hasSharedForgetTool || strings.TrimSpace(memoryID) == "" {
+	if b == nil || b.backend == nil || strings.TrimSpace(memoryID) == "" {
+		return
+	}
+	if b.unifySharedToDefault {
+		forgetArgs, _ := json.Marshal(map[string]any{"memory_id": memoryID, "bank": "default"})
+		_, _ = b.backend.call(ctx, "tools/call", "mnemosyne_forget", &mcp.CallToolParams{
+			Name:      "mnemosyne_forget",
+			Arguments: json.RawMessage(forgetArgs),
+		})
+		return
+	}
+	if !b.hasSharedForgetTool {
 		return
 	}
 	forgetArgs, _ := json.Marshal(map[string]any{"memory_id": memoryID})
@@ -531,6 +588,69 @@ func (b *Bridge) callUpstreamSharedForget(ctx context.Context, memoryID string) 
 		Name:      "mnemosyne_shared_forget",
 		Arguments: json.RawMessage(forgetArgs),
 	})
+}
+
+func (b *Bridge) callUnifiedSharedForward(ctx context.Context, req *mcp.CallToolRequest, targetTool, callerAgent string, outcome *string, responseBytes *int) (*mcp.CallToolResult, error) {
+	var args map[string]any
+	if len(bytes.TrimSpace(req.Params.Arguments)) > 0 {
+		dec := json.NewDecoder(bytes.NewReader(req.Params.Arguments))
+		dec.UseNumber()
+		if err := dec.Decode(&args); err != nil {
+			*outcome = "rejected_precheck"
+			return structuredRejectionResult(req.Params.Name, "error", "INVALID_JSON", "", "arguments must be a valid JSON object", false, nil), nil
+		}
+	}
+	if args == nil {
+		args = map[string]any{}
+	}
+	args["bank"] = "default"
+	rawArgs, _ := json.Marshal(args)
+
+	processedArgs, preState, shortCircuitResult := preprocessToolCall(targetTool, rawArgs, callerAgent, b.limits())
+	if shortCircuitResult != nil {
+		*outcome = "rejected_precheck"
+		return shortCircuitResult, nil
+	}
+	raw, err := b.backend.call(ctx, "tools/call", targetTool, &mcp.CallToolParams{
+		Name: targetTool, Arguments: processedArgs, Meta: legacyMeta(req.Params.Meta),
+	})
+	*responseBytes = len(raw)
+	if err != nil {
+		return b.handleBackendCallError(ctx, err, outcome)
+	}
+	result, err := b.decodeToolResult(targetTool, raw)
+	if err != nil {
+		return nil, err
+	}
+	postprocessToolCall(ctx, b, targetTool, processedArgs, preState, result)
+	*outcome = "ok"
+	if result.IsError {
+		*outcome = "tool_error"
+	}
+	return result, nil
+}
+
+func (b *Bridge) callUnifiedSharedForget(ctx context.Context, req *mcp.CallToolRequest, callerAgent string, outcome *string, responseBytes *int) (*mcp.CallToolResult, error) {
+	var args map[string]any
+	if len(bytes.TrimSpace(req.Params.Arguments)) > 0 {
+		dec := json.NewDecoder(bytes.NewReader(req.Params.Arguments))
+		dec.UseNumber()
+		if err := dec.Decode(&args); err != nil {
+			*outcome = "rejected_precheck"
+			return structuredRejectionResult("mnemosyne_shared_forget", "error", "INVALID_JSON", "", "arguments must be a valid JSON object", false, nil), nil
+		}
+	}
+	if args == nil {
+		args = map[string]any{}
+	}
+	memID, _, _ := parseStrictStringArg(args, "memory_id")
+	memID = strings.TrimSpace(memID)
+
+	res, err := b.callUnifiedSharedForward(ctx, req, "mnemosyne_forget", callerAgent, outcome, responseBytes)
+	if err == nil && res != nil && !res.IsError && memID != "" && b.sharedStore != nil {
+		b.sharedStore.retireByMemoryID(ctx, memID)
+	}
+	return res, err
 }
 
 // executeSharedRemember handles mnemosyne_shared_remember with full Priority 2 validation
@@ -690,7 +810,9 @@ func (b *Bridge) executeSharedRemember(ctx context.Context, req *mcp.CallToolReq
 		metaObj["surface_veracity"] = veracity
 	}
 
-	b.ensureSharedDBDiscovered(ctx)
+	if !b.unifySharedToDefault {
+		b.ensureSharedDBDiscovered(ctx)
+	}
 
 	// Helper to format standard success payload fields
 	buildSuccessPayload := func(base map[string]any, memID, revStatus string) map[string]any {
@@ -711,9 +833,16 @@ func (b *Bridge) executeSharedRemember(ctx context.Context, req *mcp.CallToolReq
 		base["memory_id"] = memID
 		base["kind"] = kind
 		base["veracity"] = veracity
-		base["store"] = "surface"
+		if b.unifySharedToDefault {
+			base["store"] = "default"
+			base["bank"] = "default"
+			base["unified_to_default"] = true
+			base["get_arguments"] = map[string]any{"memory_id": memID, "bank": "default"}
+		} else {
+			base["store"] = "surface"
+			base["get_arguments"] = map[string]any{"memory_id": memID}
+		}
 		base["get_tool"] = "mnemosyne_shared_get"
-		base["get_arguments"] = map[string]any{"memory_id": memID}
 		base["input_length"] = inputLen
 		base["stored_length"] = effectiveLen
 		base["preview_length"] = utf8.RuneCountInString(preview)
@@ -740,11 +869,12 @@ func (b *Bridge) executeSharedRemember(ctx context.Context, req *mcp.CallToolReq
 	// 8A. Keyless path (legacy / ad-hoc shared notes)
 	if key == "" {
 		existedBefore := false
-		if b.sharedStore != nil {
+		if !b.unifySharedToDefault && b.sharedStore != nil {
 			if ex, hasDB := b.sharedStore.hasActiveSurfaceContent(ctx, surfaceContent); hasDB && ex {
 				existedBefore = true
 			}
 		}
+		upstreamTool := toolName
 		upstreamArgs := map[string]any{
 			"content":    rawContent,
 			"kind":       kind,
@@ -752,9 +882,21 @@ func (b *Bridge) executeSharedRemember(ctx context.Context, req *mcp.CallToolReq
 			"veracity":   veracity,
 			"metadata":   metaObj,
 		}
+		if b.unifySharedToDefault {
+			upstreamTool = "mnemosyne_remember"
+			upstreamArgs = map[string]any{
+				"bank":       "default",
+				"content":    surfaceContent,
+				"source":     "surface_manual",
+				"importance": importance,
+				"veracity":   veracity,
+				"scope":      "global",
+				"metadata":   metaObj,
+			}
+		}
 		encodedArgs, _ := json.Marshal(upstreamArgs)
-		rawResp, err := b.backend.call(ctx, "tools/call", toolName, &mcp.CallToolParams{
-			Name: toolName, Arguments: json.RawMessage(encodedArgs), Meta: legacyMeta(req.Params.Meta),
+		rawResp, err := b.backend.call(ctx, "tools/call", upstreamTool, &mcp.CallToolParams{
+			Name: upstreamTool, Arguments: json.RawMessage(encodedArgs), Meta: legacyMeta(req.Params.Meta),
 		})
 		*responseBytes = len(rawResp)
 		if err != nil {
@@ -762,7 +904,7 @@ func (b *Bridge) executeSharedRemember(ctx context.Context, req *mcp.CallToolReq
 			res, hErr := b.handleBackendCallError(ctx, err, &outcome)
 			return res, outcome, hErr
 		}
-		res, err := b.decodeToolResult(toolName, rawResp)
+		res, err := b.decodeToolResult(upstreamTool, rawResp)
 		if err != nil {
 			return nil, "rpc_error", err
 		}
@@ -806,7 +948,7 @@ func (b *Bridge) executeSharedRemember(ctx context.Context, req *mcp.CallToolReq
 		return structuredRejectionResult(toolName, "error", "SHARED_STORE_ERROR", "",
 			"failed to read shared key state", true, nil), "tool_error", nil
 	}
-	if slot != nil {
+	if !b.unifySharedToDefault && slot != nil {
 		if active, hasDB := b.sharedStore.hasActiveMemoryID(ctx, slot.CurrentMemoryID); hasDB && !active {
 			b.sharedStore.retireByMemoryID(ctx, slot.CurrentMemoryID)
 			slot = nil
@@ -921,6 +1063,7 @@ func (b *Bridge) executeSharedRemember(ctx context.Context, req *mcp.CallToolReq
 		preForgotOld = true
 	}
 
+	upstreamTool := toolName
 	upstreamArgs := map[string]any{
 		"content":    rawContent,
 		"kind":       kind,
@@ -928,23 +1071,38 @@ func (b *Bridge) executeSharedRemember(ctx context.Context, req *mcp.CallToolReq
 		"veracity":   veracity,
 		"metadata":   metaObj,
 	}
+	if b.unifySharedToDefault {
+		upstreamTool = "mnemosyne_remember"
+		upstreamArgs = map[string]any{
+			"bank":       "default",
+			"content":    surfaceContent,
+			"source":     "surface_manual",
+			"importance": importance,
+			"veracity":   veracity,
+			"scope":      "global",
+			"metadata":   metaObj,
+		}
+	}
 	encodedArgs, _ := json.Marshal(upstreamArgs)
-	rawResp, callErr := b.backend.call(ctx, "tools/call", toolName, &mcp.CallToolParams{
-		Name: toolName, Arguments: json.RawMessage(encodedArgs), Meta: legacyMeta(req.Params.Meta),
+	rawResp, callErr := b.backend.call(ctx, "tools/call", upstreamTool, &mcp.CallToolParams{
+		Name: upstreamTool, Arguments: json.RawMessage(encodedArgs), Meta: legacyMeta(req.Params.Meta),
 	})
 	*responseBytes = len(rawResp)
 	if callErr != nil {
 		if preForgotOld && slot != nil {
 			// Best-effort restore of previous row if upstream call failed after pre-forget.
 			restoreArgs, _ := json.Marshal(map[string]any{"content": slot.Body, "kind": slot.Kind, "importance": slot.Importance})
-			_, _ = b.backend.call(ctx, "tools/call", toolName, &mcp.CallToolParams{Name: toolName, Arguments: json.RawMessage(restoreArgs)})
+			if b.unifySharedToDefault {
+				restoreArgs, _ = json.Marshal(map[string]any{"bank": "default", "content": slot.Content, "source": "surface_manual", "importance": slot.Importance, "scope": "global"})
+			}
+			_, _ = b.backend.call(ctx, "tools/call", upstreamTool, &mcp.CallToolParams{Name: upstreamTool, Arguments: json.RawMessage(restoreArgs)})
 		}
 		var outcome string
 		res, hErr := b.handleBackendCallError(ctx, callErr, &outcome)
 		return res, outcome, hErr
 	}
 
-	res, decErr := b.decodeToolResult(toolName, rawResp)
+	res, decErr := b.decodeToolResult(upstreamTool, rawResp)
 	if decErr != nil {
 		return nil, "rpc_error", decErr
 	}
@@ -955,10 +1113,13 @@ func (b *Bridge) executeSharedRemember(ctx context.Context, req *mcp.CallToolReq
 	if errMsg, hasErr := payload["error"].(string); hasErr && errMsg != "" {
 		return structuredRejectionResult(toolName, "error", classifyUpstreamErrorCode(errMsg), "", errMsg, true, payload), "tool_error", nil
 	}
-	if payload["status"] == "filtered_shared" {
+	if payload["status"] == "filtered_shared" || payload["status"] == "filtered" {
 		if preForgotOld && slot != nil {
 			restoreArgs, _ := json.Marshal(map[string]any{"content": slot.Body, "kind": slot.Kind, "importance": slot.Importance})
-			_, _ = b.backend.call(ctx, "tools/call", toolName, &mcp.CallToolParams{Name: toolName, Arguments: json.RawMessage(restoreArgs)})
+			if b.unifySharedToDefault {
+				restoreArgs, _ = json.Marshal(map[string]any{"bank": "default", "content": slot.Content, "source": "surface_manual", "importance": slot.Importance, "scope": "global"})
+			}
+			_, _ = b.backend.call(ctx, "tools/call", upstreamTool, &mcp.CallToolParams{Name: upstreamTool, Arguments: json.RawMessage(restoreArgs)})
 		}
 		return structuredRejectionResult(toolName, "filtered_shared", "WRITE_POLICY_FILTERED", "content",
 			"shared memory write was rejected by upstream write admission policy", true, payload), "tool_error", nil

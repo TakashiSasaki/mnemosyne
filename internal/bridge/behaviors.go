@@ -25,9 +25,10 @@ const (
 )
 
 type behaviorLimits struct {
-	RecallCap           int
-	MaxWriteChars       int
-	MaxSharedWriteChars int
+	RecallCap            int
+	MaxWriteChars        int
+	MaxSharedWriteChars  int
+	UnifySharedToDefault bool
 }
 
 var (
@@ -105,11 +106,24 @@ func adjustToolDefinition(tool *mcp.Tool, lim behaviorLimits) {
 			tool.Description = strings.TrimSpace(tool.Description) +
 				fmt.Sprintf(" Note: New shared memories are limited to <= %d effective characters (including the 'Surface <kind>: ' prefix); over-length or invalid writes return isError=true with machine-readable error_code. Pass optional 'key' for idempotent shared rule revisions (revision_status: 'created' | 'unchanged' | 'updated') and 'expected_version' / 'expected_memory_id' for conflict detection. Read back in one call via mnemosyne_shared_get (by memory_id or key). Reads via mnemosyne_shared_recall return full untruncated content (up to %d characters).", lim.MaxSharedWriteChars, lim.RecallCap)
 		}
+		if lim.UnifySharedToDefault {
+			tool.Description = strings.TrimSpace(tool.Description) +
+				" Unified bank mode: writes directly to the shared 'default' bank (prefer mnemosyne_remember for normal memories; use mnemosyne_shared_remember when you need 'key'-based idempotent revisions)."
+		}
 		adjustSharedRememberSchema(&tool.InputSchema)
 		relaxMetadataSchema(&tool.InputSchema)
 	case "mnemosyne_shared_recall":
 		tool.Description = strings.TrimSpace(tool.Description) +
 			fmt.Sprintf(" Note: Returns full untruncated content up to %d characters (indicated by content_length and truncated fields). Multi-word queries use hybrid re-ranking and automatic token fallback when the upstream lexical gate returns 0 hits. To fetch a known shared memory directly without search, call mnemosyne_shared_get(memory_id='sf_...') or mnemosyne_shared_get(key='...'). %s", lim.RecallCap, recallMetadataNote)
+		if lim.UnifySharedToDefault {
+			tool.Description = strings.TrimSpace(tool.Description) +
+				" Unified bank mode: searches the unified 'default' bank directly (equivalent to mnemosyne_recall)."
+		}
+	case "mnemosyne_shared_forget", "mnemosyne_shared_stats":
+		if lim.UnifySharedToDefault {
+			tool.Description = strings.TrimSpace(tool.Description) +
+				" Unified bank mode: operates directly on the unified 'default' bank."
+		}
 	case "mnemosyne_get":
 		tool.Description = strings.TrimSpace(tool.Description) +
 			" Note: Supports both private bank IDs and shared surface IDs ('sf_...' or store='surface', or via mnemosyne_shared_get) with strict store isolation."

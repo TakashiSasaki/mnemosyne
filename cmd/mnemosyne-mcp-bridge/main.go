@@ -69,6 +69,7 @@ func run() error {
 	maxSharedWriteChars := flag.Int("max-shared-write-chars", bridge.DefaultMaxSharedWriteChars, "maximum effective characters accepted for shared surface memories (<0 disables)")
 	sharedDBPath := flag.String("shared-db-path", os.Getenv("MNEMOSYNE_SHARED_DB_PATH"), "optional path to shared surface SQLite DB (auto-discovered from mnemosyne_shared_stats when empty)")
 	sharedKeysDBPath := flag.String("shared-keys-db-path", "", "optional path to bridge shared keys SQLite DB (defaults beside shared-db-path)")
+	unifySharedToDefault := flag.Bool("unify-shared-to-default", false, "route mnemosyne_shared_* and surface aliases to the unified default bank")
 	showVersion := flag.Bool("version", false, "print version and Git build identity")
 	flag.Parse()
 	if *showVersion {
@@ -85,23 +86,24 @@ func run() error {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 	b, err := bridge.New(ctx, bridge.Config{
-		BackendURL:          *backend,
-		BackendProtocol:     *protocol,
-		Version:             buildVersion(),
-		RequestTimeout:      *timeout,
-		StartupTimeout:      *startupTimeout,
-		MaintenanceLock:     *maintenanceLock,
-		KeepAliveInterval:   *keepalive,
-		ProbeTimeout:        *probeTimeout,
-		ServerName:          *serverName,
-		ServerTitle:         *serverTitle,
-		ServerWebsiteURL:    *serverWebsite,
-		DefaultAuthor:       *defaultAuthor,
-		RecallCap:           *recallCap,
-		MaxWriteChars:       *maxWriteChars,
-		MaxSharedWriteChars: *maxSharedWriteChars,
-		SharedDBPath:        *sharedDBPath,
-		SharedKeysDBPath:    *sharedKeysDBPath,
+		BackendURL:           *backend,
+		BackendProtocol:      *protocol,
+		Version:              buildVersion(),
+		RequestTimeout:       *timeout,
+		StartupTimeout:       *startupTimeout,
+		MaintenanceLock:      *maintenanceLock,
+		KeepAliveInterval:    *keepalive,
+		ProbeTimeout:         *probeTimeout,
+		ServerName:           *serverName,
+		ServerTitle:          *serverTitle,
+		ServerWebsiteURL:     *serverWebsite,
+		DefaultAuthor:        *defaultAuthor,
+		RecallCap:            *recallCap,
+		MaxWriteChars:        *maxWriteChars,
+		MaxSharedWriteChars:  *maxSharedWriteChars,
+		SharedDBPath:         *sharedDBPath,
+		SharedKeysDBPath:     *sharedKeysDBPath,
+		UnifySharedToDefault: *unifySharedToDefault,
 	})
 	if err != nil {
 		return err

@@ -29,45 +29,47 @@ func callReference(ctx context.Context) string {
 
 // Config describes one backend and one shared application session.
 type Config struct {
-	BackendURL          string
-	BackendProtocol     string
-	Version             string
-	ServerName          string
-	ServerTitle         string
-	ServerWebsiteURL    string
-	ServerIcons         []mcp.Icon
-	RequestTimeout      time.Duration
-	StartupTimeout      time.Duration
-	MaintenanceLock     string
-	HTTPClient          *http.Client
-	Logger              *slog.Logger
-	KeepAliveInterval   time.Duration
-	ProbeTimeout        time.Duration
-	DefaultAuthor       string
-	RecallCap           int
-	MaxWriteChars       int
-	MaxSharedWriteChars int
-	SharedDBPath        string
-	SharedKeysDBPath    string
+	BackendURL           string
+	BackendProtocol      string
+	Version              string
+	ServerName           string
+	ServerTitle          string
+	ServerWebsiteURL     string
+	ServerIcons          []mcp.Icon
+	RequestTimeout       time.Duration
+	StartupTimeout       time.Duration
+	MaintenanceLock      string
+	HTTPClient           *http.Client
+	Logger               *slog.Logger
+	KeepAliveInterval    time.Duration
+	ProbeTimeout         time.Duration
+	DefaultAuthor        string
+	RecallCap            int
+	MaxWriteChars        int
+	MaxSharedWriteChars  int
+	SharedDBPath         string
+	SharedKeysDBPath     string
+	UnifySharedToDefault bool
 }
 
 // Bridge owns a backend session and a snapshot of its tools and prompts.
 type Bridge struct {
-	backend             *managedBackend
-	server              *mcp.Server
-	sharedStore         *sharedStore
-	hasSharedStatsTool  bool
-	hasSharedForgetTool bool
-	logger              *slog.Logger
-	timeout             time.Duration
-	version             string
-	defaultAuthor       string
-	recallCap           int
-	maxWriteChars       int
-	maxSharedWriteChars int
-	catalogFingerprint  string
-	tools               int
-	prompts             int
+	backend              *managedBackend
+	server               *mcp.Server
+	sharedStore          *sharedStore
+	hasSharedStatsTool   bool
+	hasSharedForgetTool  bool
+	unifySharedToDefault bool
+	logger               *slog.Logger
+	timeout              time.Duration
+	version              string
+	defaultAuthor        string
+	recallCap            int
+	maxWriteChars        int
+	maxSharedWriteChars  int
+	catalogFingerprint   string
+	tools                int
+	prompts              int
 }
 
 func (b *Bridge) limits() behaviorLimits {
@@ -76,9 +78,10 @@ func (b *Bridge) limits() behaviorLimits {
 		rc = DefaultRecallCap
 	}
 	return behaviorLimits{
-		RecallCap:           rc,
-		MaxWriteChars:       b.maxWriteChars,
-		MaxSharedWriteChars: b.maxSharedWriteChars,
+		RecallCap:            rc,
+		MaxWriteChars:        b.maxWriteChars,
+		MaxSharedWriteChars:  b.maxSharedWriteChars,
+		UnifySharedToDefault: b.unifySharedToDefault,
 	}
 }
 
@@ -156,14 +159,15 @@ func New(ctx context.Context, cfg Config) (_ *Bridge, err error) {
 		return nil, fmt.Errorf("initialize shared store: %w", err)
 	}
 	b := &Bridge{
-		sharedStore:         shStore,
-		timeout:             cfg.RequestTimeout,
-		logger:              cfg.Logger,
-		version:             cfg.Version,
-		defaultAuthor:       strings.TrimSpace(cfg.DefaultAuthor),
-		recallCap:           cfg.RecallCap,
-		maxWriteChars:       cfg.MaxWriteChars,
-		maxSharedWriteChars: cfg.MaxSharedWriteChars,
+		sharedStore:          shStore,
+		timeout:              cfg.RequestTimeout,
+		logger:               cfg.Logger,
+		version:              cfg.Version,
+		defaultAuthor:        strings.TrimSpace(cfg.DefaultAuthor),
+		recallCap:            cfg.RecallCap,
+		maxWriteChars:        cfg.MaxWriteChars,
+		maxSharedWriteChars:  cfg.MaxSharedWriteChars,
+		unifySharedToDefault: cfg.UnifySharedToDefault,
 	}
 	defer func() {
 		// SDK registration rejects malformed schemas with a panic. Surface that as
@@ -349,6 +353,16 @@ func (b *Bridge) callTool(ctx context.Context, req *mcp.CallToolRequest) (*mcp.C
 		res, oc, shErr := b.executeSharedRemember(ctx, req, callerAgent, &responseBytes)
 		outcome = oc
 		return res, shErr
+	}
+	if b.unifySharedToDefault {
+		switch req.Params.Name {
+		case "mnemosyne_shared_recall":
+			return b.callUnifiedSharedForward(ctx, req, "mnemosyne_recall", callerAgent, &outcome, &responseBytes)
+		case "mnemosyne_shared_forget":
+			return b.callUnifiedSharedForget(ctx, req, callerAgent, &outcome, &responseBytes)
+		case "mnemosyne_shared_stats":
+			return b.callUnifiedSharedForward(ctx, req, "mnemosyne_stats", callerAgent, &outcome, &responseBytes)
+		}
 	}
 	if req.Params.Name == "mnemosyne_get" {
 		if intercepted, handled := b.interceptGetIfShared(ctx, req.Params.Arguments); handled {
