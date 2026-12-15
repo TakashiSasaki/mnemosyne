@@ -926,6 +926,13 @@ func enrichAndRerankRecallPayload(ctx context.Context, b *Bridge, toolName strin
 	}
 	anyTruncated := false
 	canRerank := len(results) > 1
+	batchHasVec := false
+	for _, rawItem := range results {
+		if m, ok := rawItem.(map[string]any); ok && toFloat64(m["dense_score"]) > 0 {
+			batchHasVec = true
+			break
+		}
+	}
 	for _, rawItem := range results {
 		item, ok := rawItem.(map[string]any)
 		if !ok {
@@ -974,10 +981,10 @@ func enrichAndRerankRecallPayload(ctx context.Context, b *Bridge, toolName strin
 				item["token_match_ratio"] = math.Round(ratio*10000) / 10000
 			}
 			var hybrid float64
-			if vecScore > 0 {
+			if vecScore > 0 || batchHasVec {
 				hybrid = vecScore*vw + effectiveFTS*fw + impScore*iw
 			} else {
-				// Vector score unavailable (e.g. unindexed bank); re-normalize fts + importance.
+				// Vector score unavailable for the whole batch (e.g. unindexed bank); re-normalize fts + importance.
 				denom := fw + iw
 				if denom <= 0 {
 					denom = 1.0
