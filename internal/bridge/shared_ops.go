@@ -57,13 +57,22 @@ func structuredRejectionResult(toolName, status, errorCode, field, message strin
 	return jsonToolResult(payload, true)
 }
 
-func buildSharedGetTool() *mcp.Tool {
-	schema := json.RawMessage(`{
+func buildSharedGetTool(lim behaviorLimits) *mcp.Tool {
+	memIDDesc := "Shared surface memory ID (e.g. 'sf_...') returned by mnemosyne_shared_remember or mnemosyne_shared_recall."
+	desc := "Retrieve a single cross-agent shared surface memory in one call by its memory_id (e.g. 'sf_...') or by its logical key. " +
+		"Pure read with no side effects. Strictly isolated to the shared surface DB (never reads private tenant banks)."
+	title := "Get Shared Surface Memory"
+	if lim.UnifySharedToDefault {
+		memIDDesc = "Memory ID in the unified 'default' bank (or legacy 'sf_...' ID)."
+		desc = "Retrieve a single memory in one call by its logical 'key' (from mnemosyne_shared_remember) or by its memory_id from the unified 'default' bank. Pure read with no side effects."
+		title = "Get Memory by Key or ID"
+	}
+	schema := json.RawMessage(fmt.Sprintf(`{
   "type": "object",
   "properties": {
     "memory_id": {
       "type": "string",
-      "description": "Shared surface memory ID (e.g. 'sf_...') returned by mnemosyne_shared_remember or mnemosyne_shared_recall."
+      "description": %q
     },
     "key": {
       "type": "string",
@@ -72,19 +81,18 @@ func buildSharedGetTool() *mcp.Tool {
     "include_history": {
       "type": "boolean",
       "default": false,
-      "description": "If true, include superseded revisions when looking up a keyed shared memory."
+      "description": "If true, include superseded revisions when looking up a keyed memory."
     }
   }
-}`)
+}`, memIDDesc))
 	readOnly := true
 	openWorld := false
 	return &mcp.Tool{
-		Name: "mnemosyne_shared_get",
-		Description: "Retrieve a single cross-agent shared surface memory in one call by its memory_id (e.g. 'sf_...') or by its logical key. " +
-			"Pure read with no side effects. Strictly isolated to the shared surface DB (never reads private tenant banks).",
+		Name:        "mnemosyne_shared_get",
+		Description: desc,
 		InputSchema: schema,
 		Annotations: &mcp.ToolAnnotations{
-			Title:         "Get Shared Surface Memory",
+			Title:         title,
 			ReadOnlyHint:  readOnly,
 			OpenWorldHint: &openWorld,
 		},
@@ -206,7 +214,7 @@ func adjustBatchSchema(rawSchema *any) {
 	}
 }
 
-func adjustGetSchema(rawSchema *any) {
+func adjustGetSchema(rawSchema *any, lim behaviorLimits) {
 	raw, ok := (*rawSchema).(json.RawMessage)
 	if !ok || len(raw) == 0 {
 		return
@@ -222,24 +230,41 @@ func adjustGetSchema(rawSchema *any) {
 		props = map[string]any{}
 		schema["properties"] = props
 	}
-	props["store"] = map[string]any{
-		"type":        "string",
-		"enum":        AllowedStoreValues,
-		"description": "Target store: 'private' (tenant bank selectable via 'bank') or 'surface' (shared cross-agent surface DB). When omitted with no 'bank', 'sf_...' shared IDs automatically resolve against the shared surface store without exposing private memories.",
-	}
-	props["key"] = map[string]any{
-		"type":        "string",
-		"description": "Logical shared rule key (when reading from store='surface').",
-	}
-	props["include_history"] = map[string]any{
-		"type":        "boolean",
-		"default":     false,
-		"description": "Include superseded history when reading a keyed shared surface memory.",
-	}
-	if bankProp, ok := props["bank"].(map[string]any); ok {
-		desc, _ := bankProp["description"].(string)
-		if !strings.Contains(desc, "'surface'") {
-			bankProp["description"] = strings.TrimSpace(desc) + " Passing bank='surface' or bank='shared' also routes strictly to the shared surface store."
+	if lim.UnifySharedToDefault {
+		props["store"] = map[string]any{
+			"type":        "string",
+			"enum":        AllowedStoreValues,
+			"description": "Optional legacy store selector ('private' or 'surface'); on this server both route to the unified 'default' bank.",
+		}
+		props["key"] = map[string]any{
+			"type":        "string",
+			"description": "Logical key (from mnemosyne_shared_remember) to look up the active keyed revision.",
+		}
+		props["include_history"] = map[string]any{
+			"type":        "boolean",
+			"default":     false,
+			"description": "Include superseded history when reading a keyed memory.",
+		}
+	} else {
+		props["store"] = map[string]any{
+			"type":        "string",
+			"enum":        AllowedStoreValues,
+			"description": "Target store: 'private' (tenant bank selectable via 'bank') or 'surface' (shared cross-agent surface DB). When omitted with no 'bank', 'sf_...' shared IDs automatically resolve against the shared surface store without exposing private memories.",
+		}
+		props["key"] = map[string]any{
+			"type":        "string",
+			"description": "Logical shared rule key (when reading from store='surface').",
+		}
+		props["include_history"] = map[string]any{
+			"type":        "boolean",
+			"default":     false,
+			"description": "Include superseded history when reading a keyed shared surface memory.",
+		}
+		if bankProp, ok := props["bank"].(map[string]any); ok {
+			desc, _ := bankProp["description"].(string)
+			if !strings.Contains(desc, "'surface'") {
+				bankProp["description"] = strings.TrimSpace(desc) + " Passing bank='surface' or bank='shared' also routes strictly to the shared surface store."
+			}
 		}
 	}
 	// Allow either memory_id or key when store='surface'.

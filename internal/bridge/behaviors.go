@@ -62,6 +62,7 @@ type preprocessState struct {
 	hasUpdatedByFooter bool
 	metadataNormalized bool
 	requestedLimit     int
+	upstreamLimit      int
 	vecWeight          *float64
 	ftsWeight          *float64
 	importanceWeight   *float64
@@ -104,7 +105,7 @@ const (
 		"- Identifiers & metadata: Metadata is NOT indexed for search; always include searchable IDs, commit SHAs, hashes, and URLs inside 'content'.\n" +
 		"- Attribution: Include [written_by: <agent> @ YYYY-MM-DD] (or [updated_by: ...]) in content and metadata.written_by on writes.\n" +
 		"- Full recall: mnemosyne_recall_full returns untruncated content; if using mnemosyne_recall, follow up with mnemosyne_get when truncated=true.\n" +
-		"- Detailed guide: Read MCP resource mnemosyne://guide/usage for the full operational guide."
+		"- Detailed guide: Read MCP resource mnemosyne://guide/usage (or call mnemosyne_shared_get(key=\"guide:mnemosyne:usage\") if your client does not support MCP Resources) for the full operational guide."
 )
 
 // adjustToolDefinition updates upstream tool descriptions and schemas to document
@@ -144,7 +145,9 @@ func adjustToolDefinition(tool *mcp.Tool, lim behaviorLimits) {
 			tool.Description = strings.TrimSpace(tool.Description) +
 				" Note: Supports both private bank IDs and shared surface IDs ('sf_...' or store='surface', or via mnemosyne_shared_get) with strict store isolation."
 		}
-		adjustGetSchema(&tool.InputSchema)
+		adjustGetSchema(&tool.InputSchema, lim)
+	case "mnemosyne_triple_query":
+		adjustTripleQuerySchema(&tool.InputSchema)
 	case "mnemosyne_recall":
 		tool.Description = strings.TrimSpace(tool.Description) +
 			fmt.Sprintf(" Note: Returns full untruncated content up to %d characters (indicated by content_length and truncated fields). If truncated=true, call mnemosyne_get or mnemosyne_recall_full. %s", lim.RecallCap, recallMetadataNote)
@@ -178,6 +181,34 @@ func adjustToolDefinition(tool *mcp.Tool, lim behaviorLimits) {
 	case "mnemosyne_stats":
 		tool.Description = strings.TrimSpace(tool.Description) +
 			" Note: In beam mode, active memories live in stats.beam.working_memory.total + stats.beam.episodic_memory.total (also reported as stats.active_beam_total_memories); stats.total_memories counts only the legacy memories table."
+	}
+}
+
+func adjustTripleQuerySchema(rawSchema *any) {
+	raw, ok := (*rawSchema).(json.RawMessage)
+	if !ok || len(raw) == 0 {
+		return
+	}
+	var schema map[string]any
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.UseNumber()
+	if err := dec.Decode(&schema); err != nil {
+		return
+	}
+	props, ok := schema["properties"].(map[string]any)
+	if !ok {
+		props = map[string]any{}
+		schema["properties"] = props
+	}
+	if _, exists := props["limit"]; !exists {
+		props["limit"] = map[string]any{
+			"type":        "integer",
+			"minimum":     1,
+			"description": "Optional maximum number of triples to return.",
+		}
+	}
+	if updated, err := json.Marshal(schema); err == nil {
+		*rawSchema = json.RawMessage(updated)
 	}
 }
 
@@ -239,7 +270,7 @@ func relaxMetadataSchema(rawSchema *any) {
 	}
 }
 
-func buildRecallFullTool(recallSchema json.RawMessage) *mcp.Tool {
+func buildRecallFullTool(recallSchema json.RawMessage, lim behaviorLimits) *mcp.Tool {
 	schema := recallSchema
 	if len(schema) == 0 {
 		schema = json.RawMessage(`{"type":"object","properties":{"query":{"type":"string","description":"Search query"},"limit":{"type":"integer","default":5},"bank":{"type":"string"}},"required":["query"]}`)
@@ -249,11 +280,15 @@ func buildRecallFullTool(recallSchema json.RawMessage) *mcp.Tool {
 	if adjusted, ok := rawAny.(json.RawMessage); ok && len(adjusted) > 0 {
 		schema = adjusted
 	}
+	rc := lim.RecallCap
+	if rc <= 0 {
+		rc = DefaultRecallCap
+	}
 	readOnly := true
 	openWorld := false
 	return &mcp.Tool{
 		Name:        "mnemosyne_recall_full",
-		Description: "Search Mnemosyne for relevant memories (hybrid vector + FTS5 + importance with bridge re-ranking and 0-hit token fallback) and automatically fetch full, untruncated content for every hit via mnemosyne_get. Eliminates the 500-character recall truncation cap in a single tool call. " + recallMetadataNote,
+		Description: fmt.Sprintf("Search Mnemosyne for relevant memories (hybrid vector + FTS5 + importance with bridge re-ranking and 0-hit token fallback) and automatically fetch full, untruncated content (up to %d characters) for every hit via mnemosyne_get in a single tool call. %s", rc, recallMetadataNote),
 		InputSchema: schema,
 		Annotations: &mcp.ToolAnnotations{
 			Title:         "Recall Memories (Full Text)",
@@ -491,13 +526,21 @@ func preprocessToolCall(toolName string, rawArgs json.RawMessage, callerAgent st
 		state.ftsWeight = parseOptionalFloat(args["fts_weight"])
 		state.importanceWeight = parseOptionalFloat(args["importance_weight"])
 		// Fetch a wider candidate pool from upstream so hybrid re-ranking can rescue
-		// high-vector/importance memories that upstream's 80%-lexical formula ranked 6..15.
-		upstreamLimit := max(state.requestedLimit*3, 15)
-		if upstreamLimit > 50 {
-			upstreamLimit = 50
+		// high-FTS/vector/exact-ID memories even when low importance lowers upstream score.
+		upstreamLimit := max(state.requestedLimit*5, 50)
+		if upstreamLimit > 100 {
+			upstreamLimit = 100
 		}
+		state.upstreamLimit = upstreamLimit
 		if upstreamLimit > state.requestedLimit {
 			args["limit"] = upstreamLimit
+			changed = true
+		}
+
+	case "mnemosyne_triple_query":
+		if rawLim, hasLim := args["limit"]; hasLim {
+			state.requestedLimit = parseLimitArg(rawLim, 0)
+			delete(args, "limit")
 			changed = true
 		}
 	}
@@ -763,6 +806,22 @@ func postprocessToolCall(ctx context.Context, b *Bridge, toolName string, rawArg
 	case "mnemosyne_recall", "mnemosyne_shared_recall":
 		enrichAndRerankRecallPayload(ctx, b, toolName, rawArgs, state, payload)
 		modified = true
+
+	case "mnemosyne_triple_query":
+		if state.requestedLimit > 0 {
+			for _, key := range []string{"results", "triples"} {
+				if arr, ok := payload[key].([]any); ok && len(arr) > state.requestedLimit {
+					payload[key] = arr[:state.requestedLimit]
+					if _, hasRC := payload["results_count"]; hasRC {
+						payload["results_count"] = state.requestedLimit
+					}
+					if _, hasC := payload["count"]; hasC {
+						payload["count"] = state.requestedLimit
+					}
+					modified = true
+				}
+			}
+		}
 	}
 
 	if modified {
@@ -893,6 +952,14 @@ func enrichAndRerankRecallPayload(ctx context.Context, b *Bridge, toolName strin
 	}
 	if _, hasTopK := payload["top_k"]; hasTopK && state.requestedLimit > 0 {
 		payload["top_k"] = state.requestedLimit
+	}
+	if explainMap, ok := payload["explain"].(map[string]any); ok {
+		explainMap["bridge_rerank"] = map[string]any{
+			"upstream_limit":  state.upstreamLimit,
+			"requested_limit": state.requestedLimit,
+			"reranked":        canRerank,
+			"final_count":     len(results),
+		}
 	}
 
 	if toolName == "mnemosyne_shared_recall" {

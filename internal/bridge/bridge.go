@@ -245,12 +245,12 @@ func New(ctx context.Context, cfg Config) (_ *Bridge, err error) {
 		b.hasSharedStatsTool = seen["mnemosyne_shared_stats"]
 		b.hasSharedForgetTool = seen["mnemosyne_shared_forget"]
 		if seen["mnemosyne_recall"] && !seen["mnemosyne_recall_full"] {
-			fullTool := buildRecallFullTool(recallSchema)
+			fullTool := buildRecallFullTool(recallSchema, b.limits())
 			b.server.AddTool(fullTool, b.callRecallFull)
 			b.tools++
 		}
 		if seen["mnemosyne_shared_remember"] && !seen["mnemosyne_shared_get"] {
-			sharedGetTool := buildSharedGetTool()
+			sharedGetTool := buildSharedGetTool(b.limits())
 			b.server.AddTool(sharedGetTool, b.callSharedGet)
 			b.tools++
 		}

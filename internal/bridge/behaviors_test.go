@@ -688,10 +688,19 @@ func TestUnifySharedToDefaultBank(t *testing.T) {
 	_, listResp, _ := rpc(t, s.URL, "tools/list", map[string]any{})
 	for _, raw := range rpcResult(t, listResp)["tools"].([]any) {
 		tm := raw.(map[string]any)
-		if tm["name"] == "mnemosyne_shared_remember" {
-			desc, _ := tm["description"].(string)
+		desc, _ := tm["description"].(string)
+		switch tm["name"] {
+		case "mnemosyne_shared_remember":
 			if strings.Contains(desc, "stay private") || !strings.Contains(desc, "unified 'default' bank") {
 				t.Fatalf("unexpected mnemosyne_shared_remember description: %q", desc)
+			}
+		case "mnemosyne_shared_get":
+			if strings.Contains(desc, "shared surface DB") || !strings.Contains(desc, "unified 'default' bank") {
+				t.Fatalf("unexpected mnemosyne_shared_get description: %q", desc)
+			}
+		case "mnemosyne_recall_full":
+			if strings.Contains(desc, "500-character") {
+				t.Fatalf("stale 500-character note in mnemosyne_recall_full: %q", desc)
 			}
 		}
 	}
@@ -740,14 +749,22 @@ func TestUnifySharedToDefaultBank(t *testing.T) {
 	}
 	mf.mu.Unlock()
 
-	// 4. mnemosyne_shared_recall searches default bank.
-	rec := callToolJSON(t, s.URL, "mnemosyne_shared_recall", map[string]any{"query": "Unified default rule v2"})
+	// 4. mnemosyne_shared_recall searches default bank with widened upstreamLimit >= 50.
+	mf.mu.Lock()
+	mf.recallByQ["Unified default rule v2"] = []map[string]any{
+		{"id": id2, "content": "Unified default rule v2", "fts_score": 1.0, "dense_score": 0.9, "importance": 0.8},
+	}
+	mf.mu.Unlock()
+	rec := callToolJSON(t, s.URL, "mnemosyne_shared_recall", map[string]any{"query": "Unified default rule v2", "limit": 3})
 	if rec["bank"] != "default" {
 		t.Fatalf("expected shared_recall to route to default bank, got %#v", rec)
 	}
 	mf.mu.Lock()
 	if mf.lastArgs["mnemosyne_recall"]["bank"] != "default" {
 		t.Fatalf("expected mnemosyne_recall bank='default', got %#v", mf.lastArgs["mnemosyne_recall"])
+	}
+	if toFloat64(mf.lastArgs["mnemosyne_recall"]["limit"]) < 50 {
+		t.Fatalf("expected widened upstream limit >= 50, got %#v", mf.lastArgs["mnemosyne_recall"]["limit"])
 	}
 	mf.mu.Unlock()
 
