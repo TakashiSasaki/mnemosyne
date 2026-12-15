@@ -49,6 +49,7 @@ type Config struct {
 	MaxSharedWriteChars  int
 	SharedDBPath         string
 	SharedKeysDBPath     string
+	ExportDir            string
 	UnifySharedToDefault bool
 }
 
@@ -59,6 +60,7 @@ type Bridge struct {
 	sharedStore          *sharedStore
 	hasSharedStatsTool   bool
 	hasSharedForgetTool  bool
+	exportDir            string
 	unifySharedToDefault bool
 	logger               *slog.Logger
 	timeout              time.Duration
@@ -81,6 +83,7 @@ func (b *Bridge) limits() behaviorLimits {
 		RecallCap:            rc,
 		MaxWriteChars:        b.maxWriteChars,
 		MaxSharedWriteChars:  b.maxSharedWriteChars,
+		ExportDir:            b.exportDir,
 		UnifySharedToDefault: b.unifySharedToDefault,
 	}
 }
@@ -172,6 +175,7 @@ func New(ctx context.Context, cfg Config) (_ *Bridge, err error) {
 		recallCap:            cfg.RecallCap,
 		maxWriteChars:        cfg.MaxWriteChars,
 		maxSharedWriteChars:  cfg.MaxSharedWriteChars,
+		exportDir:            strings.TrimSpace(cfg.ExportDir),
 		unifySharedToDefault: cfg.UnifySharedToDefault,
 	}
 	defer func() {

@@ -69,6 +69,7 @@ func run() error {
 	maxSharedWriteChars := flag.Int("max-shared-write-chars", bridge.DefaultMaxSharedWriteChars, "maximum effective characters accepted for shared surface memories (<0 disables)")
 	sharedDBPath := flag.String("shared-db-path", os.Getenv("MNEMOSYNE_SHARED_DB_PATH"), "optional path to shared surface SQLite DB (auto-discovered from mnemosyne_shared_stats when empty)")
 	sharedKeysDBPath := flag.String("shared-keys-db-path", "", "optional path to bridge shared keys SQLite DB (defaults beside shared-db-path)")
+	exportDir := flag.String("export-dir", "", "optional directory to confine mnemosyne_export/mnemosyne_import file paths")
 	unifySharedToDefault := flag.Bool("unify-shared-to-default", false, "route mnemosyne_shared_* and surface aliases to the unified default bank")
 	showVersion := flag.Bool("version", false, "print version and Git build identity")
 	flag.Parse()
@@ -103,6 +104,7 @@ func run() error {
 		MaxSharedWriteChars:  *maxSharedWriteChars,
 		SharedDBPath:         *sharedDBPath,
 		SharedKeysDBPath:     *sharedKeysDBPath,
+		ExportDir:            *exportDir,
 		UnifySharedToDefault: *unifySharedToDefault,
 	})
 	if err != nil {

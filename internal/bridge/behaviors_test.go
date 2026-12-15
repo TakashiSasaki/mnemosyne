@@ -776,3 +776,23 @@ func TestUnifySharedToDefaultBank(t *testing.T) {
 	}
 	mf.mu.Unlock()
 }
+
+func TestResolveConfinedExportPath(t *testing.T) {
+	dir := t.TempDir()
+	// Bare filename resolves inside exportDir
+	p, errMsg := resolveConfinedExportPath(dir, "backup.json")
+	if errMsg != "" || !strings.HasPrefix(p, dir) || !strings.HasSuffix(p, "backup.json") {
+		t.Fatalf("expected valid bare filename, got p=%q err=%q", p, errMsg)
+	}
+	// Traversal rejected
+	if _, errMsg := resolveConfinedExportPath(dir, "../escape.json"); errMsg == "" {
+		t.Fatal("expected traversal path to be rejected")
+	}
+	if _, errMsg := resolveConfinedExportPath(dir, "/etc/passwd.json"); errMsg == "" {
+		t.Fatal("expected absolute path outside exportDir to be rejected")
+	}
+	// Non-.json rejected
+	if _, errMsg := resolveConfinedExportPath(dir, "backup.txt"); errMsg == "" {
+		t.Fatal("expected non-.json path to be rejected")
+	}
+}

@@ -6,6 +6,8 @@ import (
 	"encoding/json"
 	"fmt"
 	"math"
+	"os"
+	"path/filepath"
 	"regexp"
 	"sort"
 	"strings"
@@ -28,6 +30,7 @@ type behaviorLimits struct {
 	RecallCap            int
 	MaxWriteChars        int
 	MaxSharedWriteChars  int
+	ExportDir            string
 	UnifySharedToDefault bool
 }
 
@@ -148,6 +151,16 @@ func adjustToolDefinition(tool *mcp.Tool, lim behaviorLimits) {
 		adjustGetSchema(&tool.InputSchema, lim)
 	case "mnemosyne_triple_query":
 		adjustTripleQuerySchema(&tool.InputSchema)
+	case "mnemosyne_export":
+		if lim.ExportDir != "" {
+			tool.Description = strings.TrimSpace(tool.Description) +
+				fmt.Sprintf(" Security: output_path is confined to .json files inside %s (bare filenames like 'backup.json' are placed inside that directory; path traversal outside it is rejected).", lim.ExportDir)
+		}
+	case "mnemosyne_import":
+		if lim.ExportDir != "" {
+			tool.Description = strings.TrimSpace(tool.Description) +
+				fmt.Sprintf(" Security: input_path is confined to .json files inside %s.", lim.ExportDir)
+		}
 	case "mnemosyne_recall":
 		tool.Description = strings.TrimSpace(tool.Description) +
 			fmt.Sprintf(" Note: Returns full untruncated content up to %d characters (indicated by content_length and truncated fields). If truncated=true, call mnemosyne_get or mnemosyne_recall_full. %s", lim.RecallCap, recallMetadataNote)
@@ -543,6 +556,36 @@ func preprocessToolCall(toolName string, rawArgs json.RawMessage, callerAgent st
 			delete(args, "limit")
 			changed = true
 		}
+
+	case "mnemosyne_export":
+		if lim.ExportDir != "" {
+			rawPath, _ := args["output_path"].(string)
+			resolved, errMsg := resolveConfinedExportPath(lim.ExportDir, rawPath)
+			if errMsg != "" {
+				return rawArgs, state, structuredRejectionResult(toolName, "error", "INVALID_EXPORT_PATH", "output_path", errMsg, true, map[string]any{
+					"allowed_dir": lim.ExportDir,
+				})
+			}
+			if resolved != rawPath {
+				args["output_path"] = resolved
+				changed = true
+			}
+		}
+
+	case "mnemosyne_import":
+		if lim.ExportDir != "" {
+			rawPath, _ := args["input_path"].(string)
+			resolved, errMsg := resolveConfinedExportPath(lim.ExportDir, rawPath)
+			if errMsg != "" {
+				return rawArgs, state, structuredRejectionResult(toolName, "error", "INVALID_IMPORT_PATH", "input_path", errMsg, true, map[string]any{
+					"allowed_dir": lim.ExportDir,
+				})
+			}
+			if resolved != rawPath {
+				args["input_path"] = resolved
+				changed = true
+			}
+		}
 	}
 
 	if !changed {
@@ -853,6 +896,21 @@ func postprocessToolCall(ctx context.Context, b *Bridge, toolName string, rawArg
 						payload["count"] = state.requestedLimit
 					}
 					modified = true
+				}
+			}
+		}
+
+	case "mnemosyne_graph_query":
+		for _, key := range []string{"results", "edges", "nodes"} {
+			if arr, ok := payload[key].([]any); ok {
+				for _, rawItem := range arr {
+					if m, ok := rawItem.(map[string]any); ok {
+						if w, hasW := m["weight"]; hasW {
+							rounded := math.Round(toFloat64(w)*10000) / 10000
+							m["weight"] = rounded
+							modified = true
+						}
+					}
 				}
 			}
 		}
@@ -1442,4 +1500,45 @@ func runExactIdentifierRescue(ctx context.Context, b *Bridge, toolName string, o
 		}
 	}
 	return matched
+}
+
+func resolveConfinedExportPath(exportDir, rawPath string) (string, string) {
+	trimmed := strings.TrimSpace(rawPath)
+	if trimmed == "" {
+		return "", "path is required and must be a .json file inside the allowed export directory"
+	}
+	if strings.ContainsRune(trimmed, 0) {
+		return "", "path contains invalid NUL byte"
+	}
+	baseAbs, err := filepath.Abs(exportDir)
+	if err != nil {
+		return "", "invalid server export directory configuration"
+	}
+	_ = os.MkdirAll(baseAbs, 0o700)
+	if resolvedBase, err := filepath.EvalSymlinks(baseAbs); err == nil {
+		baseAbs = resolvedBase
+	}
+	var candidate string
+	if filepath.IsAbs(trimmed) {
+		candidate = filepath.Clean(trimmed)
+	} else {
+		candidate = filepath.Clean(filepath.Join(baseAbs, trimmed))
+	}
+	rel, err := filepath.Rel(baseAbs, candidate)
+	if err != nil || rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+		return "", fmt.Sprintf("path %q escapes allowed export directory %s", rawPath, baseAbs)
+	}
+	if strings.ToLower(filepath.Ext(candidate)) != ".json" {
+		return "", "export/import path must end with .json"
+	}
+	// Resolve existing parent directory to prevent symlink escape.
+	parentDir := filepath.Dir(candidate)
+	if resolvedParent, err := filepath.EvalSymlinks(parentDir); err == nil {
+		relParent, rErr := filepath.Rel(baseAbs, resolvedParent)
+		if rErr != nil || relParent == ".." || strings.HasPrefix(relParent, ".."+string(filepath.Separator)) {
+			return "", fmt.Sprintf("path %q resolves via symlink outside allowed export directory", rawPath)
+		}
+		candidate = filepath.Join(resolvedParent, filepath.Base(candidate))
+	}
+	return candidate, ""
 }
