@@ -210,7 +210,7 @@ func New(ctx context.Context, cfg Config) (_ *Bridge, err error) {
 	}, &mcp.ServerOptions{
 		Instructions: serverInstructions,
 		Capabilities: caps,
-		Logger:       cfg.Logger,
+		Logger:       sdkWarnLogger(cfg.Logger),
 	})
 	if cfg.MaintenanceLock != "" {
 		b.server.AddReceivingMiddleware(maintenanceGate(cfg.MaintenanceLock, cfg.RequestTimeout, cfg.Logger))
@@ -292,6 +292,38 @@ func New(ctx context.Context, cfg Config) (_ *Bridge, err error) {
 		b.ensureSharedDBDiscovered(startup)
 	}
 	return b, nil
+}
+
+// minLevelHandler wraps an slog.Handler to suppress noisy below-threshold SDK logs.
+type minLevelHandler struct {
+	min  slog.Level
+	next slog.Handler
+}
+
+func (h minLevelHandler) Enabled(ctx context.Context, level slog.Level) bool {
+	return level >= h.min && h.next.Enabled(ctx, level)
+}
+
+func (h minLevelHandler) Handle(ctx context.Context, r slog.Record) error {
+	if r.Level < h.min {
+		return nil
+	}
+	return h.next.Handle(ctx, r)
+}
+
+func (h minLevelHandler) WithAttrs(attrs []slog.Attr) slog.Handler {
+	return minLevelHandler{min: h.min, next: h.next.WithAttrs(attrs)}
+}
+
+func (h minLevelHandler) WithGroup(name string) slog.Handler {
+	return minLevelHandler{min: h.min, next: h.next.WithGroup(name)}
+}
+
+func sdkWarnLogger(base *slog.Logger) *slog.Logger {
+	if base == nil {
+		return nil
+	}
+	return slog.New(minLevelHandler{min: slog.LevelWarn, next: base.Handler()})
 }
 
 // legacyMeta retains application metadata without claiming modern wire semantics.
