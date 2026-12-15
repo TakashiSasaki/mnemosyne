@@ -772,6 +772,15 @@ func postprocessToolCall(ctx context.Context, b *Bridge, toolName string, rawArg
 		}
 
 	case "mnemosyne_stats":
+		if b != nil {
+			if b.version != "" {
+				payload["bridge_version"] = b.version
+			}
+			if b.catalogFingerprint != "" {
+				payload["catalog_fingerprint"] = b.catalogFingerprint
+			}
+			modified = true
+		}
 		if statsMap, ok := payload["stats"].(map[string]any); ok {
 			if legacyTotal, hasLegacy := statsMap["total_memories"]; hasLegacy {
 				statsMap["legacy_total_memories"] = legacyTotal
@@ -788,6 +797,31 @@ func postprocessToolCall(ctx context.Context, b *Bridge, toolName string, rawArg
 				statsMap["total_memories_note"] = "In beam mode, active memories are in stats.beam.working_memory.total + stats.beam.episodic_memory.total (active_beam_total_memories); total_memories counts only the legacy memories table."
 			}
 			modified = true
+		}
+
+	case "mnemosyne_diagnose":
+		if b != nil {
+			if b.version != "" {
+				payload["bridge_version"] = b.version
+			}
+			if b.catalogFingerprint != "" {
+				payload["catalog_fingerprint"] = b.catalogFingerprint
+			}
+			modified = true
+		}
+
+	case "mnemosyne_batch":
+		if b != nil && b.unifySharedToDefault {
+			if auditEvents, ok := payload["audit_events"].([]any); ok {
+				for _, rawEv := range auditEvents {
+					if ev, ok := rawEv.(map[string]any); ok {
+						if ev["bank"] == "private" {
+							ev["bank"] = "default"
+							modified = true
+						}
+					}
+				}
+			}
 		}
 
 	case "mnemosyne_get":
@@ -850,6 +884,34 @@ func enrichAndRerankRecallPayload(ctx context.Context, b *Bridge, toolName strin
 		}
 		if len(results) == 0 {
 			payload["zero_result_diagnosis"] = "0 memories matched the upstream lexical gate. Try fewer, space-separated technical keywords or identifiers (1-2 terms) instead of a long multi-word or particle-heavy query."
+		}
+	}
+
+	// Exact-identifier rescue: when the query contains a high-specificity identifier
+	// (e.g. snake_case probe/symbol or long hex/UUID) that was dropped by upstream's
+	// importance-weighted top_k cutoff, run one zero-importance-weight pass to rescue it.
+	idTokens := extractIdentifierTokens(state.query)
+	exactIDRescueUsed := false
+	if len(idTokens) > 0 && state.importanceWeight == nil && b != nil && b.backend != nil && !resultsHaveExactIdentifier(results, idTokens) {
+		rescued := runExactIdentifierRescue(ctx, b, toolName, rawArgs, idTokens)
+		if len(rescued) > 0 {
+			seenIDs := map[string]bool{}
+			for _, rawItem := range results {
+				if m, ok := rawItem.(map[string]any); ok {
+					if id, _ := m["id"].(string); id != "" {
+						seenIDs[id] = true
+					}
+				}
+			}
+			for _, item := range rescued {
+				if m, ok := item.(map[string]any); ok {
+					if id, _ := m["id"].(string); id != "" && !seenIDs[id] {
+						seenIDs[id] = true
+						results = append(results, m)
+						exactIDRescueUsed = true
+					}
+				}
+			}
 		}
 	}
 
@@ -924,12 +986,20 @@ func enrichAndRerankRecallPayload(ctx context.Context, b *Bridge, toolName strin
 			}
 			// Gentle recency modulation (85% base + 15% recency decay).
 			hybrid = hybrid * (0.85 + 0.15*decay)
+			if len(idTokens) > 0 && contentHasExactIdentifier(content, idTokens) {
+				hybrid = min(1.0, hybrid+0.30)
+				item["exact_id_match"] = true
+			}
 			item["score"] = math.Round(hybrid*10000) / 10000
+			item["reranked"] = true
+		} else if len(idTokens) > 0 && contentHasExactIdentifier(content, idTokens) {
+			item["score"] = math.Round(min(1.0, origScore+0.30)*10000) / 10000
+			item["exact_id_match"] = true
 			item["reranked"] = true
 		}
 	}
 
-	if canRerank {
+	if canRerank || exactIDRescueUsed {
 		sort.SliceStable(results, func(i, j int) bool {
 			mi, _ := results[i].(map[string]any)
 			mj, _ := results[j].(map[string]any)
@@ -957,7 +1027,8 @@ func enrichAndRerankRecallPayload(ctx context.Context, b *Bridge, toolName strin
 		explainMap["bridge_rerank"] = map[string]any{
 			"upstream_limit":  state.upstreamLimit,
 			"requested_limit": state.requestedLimit,
-			"reranked":        canRerank,
+			"reranked":        canRerank || exactIDRescueUsed,
+			"exact_id_rescue": exactIDRescueUsed,
 			"final_count":     len(results),
 		}
 	}
@@ -1245,4 +1316,123 @@ func (b *Bridge) callRecallFull(ctx context.Context, req *mcp.CallToolRequest) (
 		tc.Text = string(encoded)
 	}
 	return res, nil
+}
+
+var identifierSplitRe = regexp.MustCompile(`[\s\[\]()"'` + "`" + `,;]+`)
+
+func extractIdentifierTokens(query string) []string {
+	var out []string
+	seen := map[string]bool{}
+	for _, raw := range identifierSplitRe.Split(strings.TrimSpace(query), -1) {
+		tok := strings.Trim(raw, ".:/\\")
+		if len(tok) < 6 {
+			continue
+		}
+		isASCII := true
+		hasDigit := false
+		hasUnderscore := false
+		hasAlpha := false
+		for _, r := range tok {
+			if r > 127 {
+				isASCII = false
+				break
+			}
+			switch {
+			case r >= '0' && r <= '9':
+				hasDigit = true
+			case (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z'):
+				hasAlpha = true
+			case r == '_':
+				hasUnderscore = true
+			case r == '-' || r == '.' || r == ':':
+			default:
+				isASCII = false
+			}
+		}
+		if !isASCII || !hasAlpha {
+			continue
+		}
+		if (hasUnderscore && len(tok) >= 6) || (hasDigit && len(tok) >= 12) {
+			low := strings.ToLower(tok)
+			if !seen[low] {
+				seen[low] = true
+				out = append(out, tok)
+			}
+		}
+	}
+	return out
+}
+
+func contentHasExactIdentifier(content string, idTokens []string) bool {
+	low := strings.ToLower(content)
+	for _, tok := range idTokens {
+		if strings.Contains(low, strings.ToLower(tok)) {
+			return true
+		}
+	}
+	return false
+}
+
+func resultsHaveExactIdentifier(results []any, idTokens []string) bool {
+	for _, rawItem := range results {
+		if m, ok := rawItem.(map[string]any); ok {
+			if c, _ := m["content"].(string); c != "" && contentHasExactIdentifier(c, idTokens) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func runExactIdentifierRescue(ctx context.Context, b *Bridge, toolName string, origRawArgs json.RawMessage, idTokens []string) []any {
+	var baseArgs map[string]any
+	if len(origRawArgs) > 0 {
+		_ = json.Unmarshal(origRawArgs, &baseArgs)
+	}
+	if baseArgs == nil {
+		baseArgs = map[string]any{}
+	}
+	rescueArgs := map[string]any{
+		"query":             baseArgs["query"],
+		"limit":             20,
+		"importance_weight": 0.0,
+		"fts_weight":        0.7,
+		"vec_weight":        0.3,
+	}
+	if bank, ok := baseArgs["bank"]; ok {
+		rescueArgs["bank"] = bank
+	}
+	encoded, err := json.Marshal(rescueArgs)
+	if err != nil {
+		return nil
+	}
+	raw, err := b.backend.call(ctx, "tools/call", toolName, &mcp.CallToolParams{
+		Name:      toolName,
+		Arguments: json.RawMessage(encoded),
+	})
+	if err != nil {
+		return nil
+	}
+	res, err := b.decodeToolResult(toolName, raw)
+	if err != nil || res == nil || res.IsError || len(res.Content) != 1 {
+		return nil
+	}
+	tc, ok := res.Content[0].(*mcp.TextContent)
+	if !ok {
+		return nil
+	}
+	var p map[string]any
+	if err := json.Unmarshal([]byte(tc.Text), &p); err != nil {
+		return nil
+	}
+	items, _ := p["results"].([]any)
+	var matched []any
+	for _, rawItem := range items {
+		if m, ok := rawItem.(map[string]any); ok {
+			if c, _ := m["content"].(string); c != "" && contentHasExactIdentifier(c, idTokens) {
+				matched = append(matched, m)
+			}
+		}
+	}
+	return matched
 }
