@@ -985,7 +985,6 @@ BANK_EXEMPT_TOOLS: frozenset = frozenset({
     "mnemosyne_shared_recall",
     "mnemosyne_shared_forget",
     "mnemosyne_shared_stats",
-    "mnemosyne_triple_end",
     "mnemosyne_sync_push",
     "mnemosyne_sync_pull",
     "mnemosyne_sync_status",

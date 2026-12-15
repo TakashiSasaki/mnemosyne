@@ -6893,11 +6893,18 @@ class BeamMemory:
                     "your", "he", "him", "his", "she", "her", "they", "them",
                     "their", "and", "but", "or", "if", "while",
                 })
-                words = [w.lower().strip(".,!?;:'\"()[]{}") for w in content.split()]
-                keywords = [w for w in words if len(w) > 2 and w not in stop_words]
-                keywords = [kw for kw in keywords if kw.isalpha()]  # FTS5-safe only
-                if len(keywords) >= 3:
-                    fts_query = " OR ".join(keywords)
+                words = [w.lower().strip(".,!?;:'\"()[]{}`") for w in content.split()]
+                keywords = [
+                    w for w in words
+                    if len(w) > 2
+                    and w not in stop_words
+                    and any(ch.isalpha() for ch in w)
+                    and all(ch.isalnum() or ch in ("_", "-") for ch in w)
+                ]
+                # Deduplicate while preserving order, cap at 12 terms
+                dedup_keywords = list(dict.fromkeys(keywords))[:12]
+                if len(dedup_keywords) >= 2:
+                    fts_query = " OR ".join(f'"{kw}"' for kw in dedup_keywords)
                     cursor = self.conn.execute(
                         "SELECT DISTINCT id FROM fts_working WHERE fts_working MATCH ? ORDER BY rank LIMIT 5",
                         (fts_query,)

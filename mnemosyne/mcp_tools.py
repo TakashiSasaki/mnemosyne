@@ -849,11 +849,44 @@ def _handle_triple_add(arguments: Dict[str, Any]) -> Dict[str, Any]:
             subject=arguments["subject"],
             predicate=predicate,
             object=arguments["object"],
-            valid_from=arguments.get("valid_from"),
+            valid_from=arguments.get("valid_from") or None,
+            valid_until=arguments.get("valid_until") or None,
             source=arguments.get("source", "conversation"),
             confidence=arguments.get("confidence", 1.0),
+            supersede=bool(arguments.get("supersede", True)),
         )
         return {"status": "added", "triple_id": triple_id, "store": "triples"}
+
+
+def _handle_triple_end(arguments: Dict[str, Any]) -> Dict[str, Any]:
+    """Handle mnemosyne_triple_end tool call."""
+    from mnemosyne.core.triples import TripleStore
+
+    subject = (arguments.get("subject") or "").strip()
+    predicate = (arguments.get("predicate") or "").strip()
+    if not subject or not predicate:
+        return {"error": "subject and predicate are required"}
+    obj = arguments.get("object")
+    if isinstance(obj, str):
+        obj = obj.strip() or None
+    valid_until = arguments.get("valid_until") or None
+    bank = _resolve_bank(arguments)
+    mem = _create_instance(bank=bank)
+    db_path = mem.beam.db_path if hasattr(mem.beam, "db_path") else mem.db_path
+    kg = TripleStore(db_path=db_path)
+    ended = kg.end(
+        subject=subject,
+        predicate=predicate,
+        object=obj,
+        valid_until=valid_until,
+    )
+    return {
+        "status": "ended" if ended > 0 else "not_found",
+        "ended_count": ended,
+        "subject": subject,
+        "predicate": predicate,
+        "bank": bank,
+    }
 
 
 def _handle_triple_query(arguments: Dict[str, Any]) -> Dict[str, Any]:
@@ -1328,6 +1361,7 @@ _TOOL_HANDLERS = {
     "mnemosyne_get": _handle_get,
     "mnemosyne_remember_media": _handle_remember_media,
     "mnemosyne_triple_add": _handle_triple_add,
+    "mnemosyne_triple_end": _handle_triple_end,
     "mnemosyne_triple_query": _handle_triple_query,
     "mnemosyne_remember_canonical": _handle_remember_canonical,
     "mnemosyne_recall_canonical": _handle_recall_canonical,
