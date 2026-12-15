@@ -7935,6 +7935,15 @@ class BeamMemory:
         ).fetchone()
         if gists_table is not None:
             cursor.execute("DELETE FROM gists WHERE memory_id = ?", (memory_id,))
+        graph_edges_table = cursor.execute(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'graph_edges'"
+        ).fetchone()
+        if graph_edges_table is not None:
+            gist_node = f"gist_{memory_id}"
+            cursor.execute(
+                "DELETE FROM graph_edges WHERE source = ? OR target = ? OR source = ? OR target = ?",
+                (memory_id, memory_id, gist_node, gist_node),
+            )
         BeamMemory._delete_derived_memory_rows(cursor, memory_id)
 
     def forget_working(self, memory_id: str) -> bool:
