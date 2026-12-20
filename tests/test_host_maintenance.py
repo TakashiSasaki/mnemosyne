@@ -1,3 +1,5 @@
+import json
+import logging
 import sqlite3
 from contextlib import closing
 
@@ -108,3 +110,269 @@ def test_backfill_reports_generation_and_index_failure_and_rolls_back(tmp_path, 
     assert conn.execute("SELECT content FROM working_memory WHERE id='candidate'").fetchone()[0] == "original"
     assert conn.execute("SELECT count(*) FROM memory_embeddings").fetchone()[0] == 1
     assert conn.execute("SELECT count(*) FROM vec_working").fetchone()[0] == 1
+
+
+def _init_snapshot_store(root, *, unique_ids=True):
+    id_col = "id TEXT PRIMARY KEY" if unique_ids else "id TEXT"
+    bank = root / "banks/work/mnemosyne.db"
+    for path in (root / host_snapshot.MEMORY, root / host_snapshot.SHARED, bank):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with closing(sqlite3.connect(path)) as db, db:
+            db.execute(f"CREATE TABLE working_memory({id_col}, content TEXT)")
+            db.execute(f"CREATE TABLE episodic_memory({id_col}, content TEXT)")
+    with closing(sqlite3.connect(root / host_snapshot.KEYS)) as db, db:
+        db.executescript("""
+            CREATE TABLE shared_key_slots(key TEXT, version INT, current_memory_id TEXT);
+            CREATE TABLE shared_key_history(key TEXT, version INT, memory_id TEXT, superseded_at TEXT);
+        """)
+    return root / host_snapshot.MEMORY, root / host_snapshot.SHARED, bank, root / host_snapshot.KEYS
+
+
+def test_snapshot_diagnostics_empty_and_roundtrip(tmp_path):
+    root = tmp_path / "data"
+    _init_snapshot_store(root)
+    snapshot = tmp_path / "snapshot"
+    host_snapshot.snapshot(root, snapshot, tmp_path / "lock", timeout=2)
+
+    manifest = json.loads((snapshot / "manifest.json").read_text(encoding="utf-8"))
+    assert manifest["format"] == 1
+    assert manifest["shared_key_diagnostics"] == {key: 0 for key in host_snapshot.DIAGNOSTIC_KEYS}
+
+    restored = tmp_path / "restored"
+    host_snapshot.restore(snapshot, restored)
+    restored_manifest = json.loads((restored / "manifest.json").read_text(encoding="utf-8"))
+    assert restored_manifest["shared_key_diagnostics"] == manifest["shared_key_diagnostics"]
+
+
+def test_snapshot_diagnostics_mixed_duplicates_banks_and_logging(tmp_path, caplog):
+    root = tmp_path / "data"
+    default_db, shared_db, bank_db, keys_db = _init_snapshot_store(root, unique_ids=False)
+
+    with closing(sqlite3.connect(default_db)) as db, db:
+        db.executemany(
+            "INSERT INTO working_memory VALUES (?, ?)",
+            [
+                ("id-def-work-dup", "secret-content-1"),
+                ("id-def-work-dup", "secret-content-1-dup"),
+                ("id-def-both-tiers", "secret-content-2"),
+                ("id-shared-and-default", "secret-content-3"),
+                ("id-changed-target", "secret-content-4"),
+            ],
+        )
+        db.executemany(
+            "INSERT INTO episodic_memory VALUES (?, ?)",
+            [
+                ("id-def-both-tiers", "secret-content-2-ep"),
+                ("id-shared-and-default", "secret-content-3-ep"),
+            ],
+        )
+    with closing(sqlite3.connect(shared_db)) as db, db:
+        db.executemany(
+            "INSERT INTO working_memory VALUES (?, ?)",
+            [("id-shared-and-default", "secret-shared-3")],
+        )
+        db.executemany(
+            "INSERT INTO episodic_memory VALUES (?, ?)",
+            [
+                ("id-shared-only-ep", "secret-shared-5"),
+                ("id-shared-and-default", "secret-shared-3-ep"),
+            ],
+        )
+    with closing(sqlite3.connect(bank_db)) as db, db:
+        db.execute("INSERT INTO working_memory VALUES ('id-bank-only', 'secret-bank-6')")
+    with closing(sqlite3.connect(keys_db)) as db, db:
+        db.executemany(
+            "INSERT INTO shared_key_slots VALUES (?, ?, ?)",
+            [
+                ("k-def-work", 1, "id-def-work-dup"),
+                ("k-def-tiers", 2, "id-def-both-tiers"),
+                ("k-shared-ep", 1, "id-shared-only-ep"),
+                ("k-both", 1, "id-shared-and-default"),
+                ("k-bank-only", 2, "id-bank-only"),
+                ("k-changed-id", 2, "id-changed-target"),
+                ("k-null-slot", 1, None),
+            ],
+        )
+        db.executemany(
+            "INSERT INTO shared_key_history VALUES (?, ?, ?, ?)",
+            [
+                ("k-def-work", 1, "id-def-work-dup", None),
+                ("k-def-tiers", 1, "id-old", "2026-01-01"),
+                ("k-def-tiers", 2, "id-def-both-tiers", None),
+                ("k-shared-ep", 1, "id-shared-only-ep", None),
+                ("k-both", 1, "id-shared-and-default", None),
+                ("k-both", 2, "id-dup-active", None),  # duplicate active key for k-both
+                ("k-bank-only", 1, "id-bank-only", None),  # wrong version active -> missing (k-bank-only, 2)
+                ("k-changed-id", 1, "id-prior", "2026-01-01"),
+                ("k-changed-id", 1, "id-prior-2", "2026-01-02"),  # multiple superseded rows are not duplicate active
+                ("k-changed-id", 2, "id-stale", None),  # same key+version active, changed memory_id
+            ],
+        )
+
+    snapshot = tmp_path / "snapshot"
+    with caplog.at_level(logging.INFO, logger=host_snapshot.logger.name):
+        host_snapshot.snapshot(root, snapshot, tmp_path / "lock", timeout=2)
+
+    manifest = json.loads((snapshot / "manifest.json").read_text(encoding="utf-8"))
+    diag = manifest["shared_key_diagnostics"]
+    assert set(diag.keys()) == set(host_snapshot.DIAGNOSTIC_KEYS)
+    assert all(type(v) is int for v in diag.values())
+    assert diag == {
+        "current_slots": 7,
+        "target_default_only": 3,
+        "target_shared_only": 1,
+        "target_both": 1,
+        "target_neither": 2,
+        "active_history_missing": 2,
+        "active_history_changed_id": 1,
+        "duplicate_active_history_keys": 1,
+    }
+    # Legacy state.shared_key_links.current_without_memory stays shared-DB-only:
+    # 7 slots minus 2 slots present in shared DB (k-shared-ep, k-both) = 5.
+    assert manifest["state"]["shared_key_links"] == {
+        "current_without_history": 3,
+        "current_without_memory": 5,
+    }
+
+    # Verify aggregate-only output in diagnostics and logs.
+    serialized = json.dumps(diag) + "\n" + caplog.text
+    for sensitive in ("secret-", "k-def-work", "k-bank-only", "id-def-work-dup", "id-bank-only", "id-stale"):
+        assert sensitive not in serialized
+    assert any(
+        r.levelno == logging.INFO and "shared_key_diagnostics current_slots=7" in r.message
+        for r in caplog.records
+    )
+    assert any(
+        r.levelno == logging.WARNING and "unresolved_targets=2" in r.message
+        for r in caplog.records
+    )
+
+    # Roundtrip restore succeeds without mutating pre-existing inconsistent rows.
+    restored = tmp_path / "restored"
+    host_snapshot.restore(snapshot, restored)
+    with closing(sqlite3.connect(restored / host_snapshot.KEYS)) as db:
+        assert db.execute("SELECT count(*) FROM shared_key_slots").fetchone()[0] == 7
+        assert db.execute("SELECT count(*) FROM shared_key_history").fetchone()[0] == 10
+    with closing(sqlite3.connect(restored / "banks/work/mnemosyne.db")) as db:
+        assert db.execute("SELECT id FROM working_memory").fetchall() == [("id-bank-only",)]
+
+
+def test_snapshot_diagnostics_runs_on_stage_after_lock_release(tmp_path, monkeypatch):
+    root = tmp_path / "data"
+    default_db, _, _, keys_db = _init_snapshot_store(root)
+    with closing(sqlite3.connect(default_db)) as db, db:
+        db.execute("INSERT INTO working_memory VALUES ('m1', 'sample')")
+    with closing(sqlite3.connect(keys_db)) as db, db:
+        db.execute("INSERT INTO shared_key_slots VALUES ('k1', 1, 'm1')")
+        db.execute("INSERT INTO shared_key_history VALUES ('k1', 1, 'm1', NULL)")
+
+    lock_path = tmp_path / "lock"
+    snapshot = tmp_path / "snapshot"
+    real_diag = host_snapshot._shared_key_diagnostics
+    observed = {}
+
+    def spy_diag(stage):
+        observed["stage"] = stage
+        # Exclusive and SQLite writer locks on root must already be released.
+        with host_snapshot.exclusive_lock(lock_path, deadline=0):
+            observed["lock_released"] = True
+        with closing(sqlite3.connect(root / host_snapshot.KEYS)) as db, db:
+            db.execute("BEGIN IMMEDIATE")
+            observed["writer_released"] = True
+        return real_diag(stage)
+
+    monkeypatch.setattr(host_snapshot, "_shared_key_diagnostics", spy_diag)
+    host_snapshot.snapshot(root, snapshot, lock_path, timeout=2)
+    assert observed["lock_released"] is True
+    assert observed["writer_released"] is True
+    assert observed["stage"] != root
+    assert observed["stage"].parent == snapshot.parent
+
+
+def test_snapshot_restore_old_v1_compat_and_tamper_detection(tmp_path):
+    root = tmp_path / "data"
+    default_db, _, bank_db, keys_db = _init_snapshot_store(root)
+    with closing(sqlite3.connect(default_db)) as db, db:
+        db.execute("INSERT INTO working_memory VALUES ('m1', 'sample')")
+    with closing(sqlite3.connect(bank_db)) as db, db:
+        db.execute("INSERT INTO episodic_memory VALUES ('b1', 'bank')")
+    with closing(sqlite3.connect(keys_db)) as db, db:
+        db.execute("INSERT INTO shared_key_slots VALUES ('k1', 1, 'm1')")
+        db.execute("INSERT INTO shared_key_history VALUES ('k1', 1, 'm1', NULL)")
+
+    snapshot = tmp_path / "snapshot"
+    host_snapshot.snapshot(root, snapshot, tmp_path / "lock", timeout=2)
+    manifest_path = snapshot / "manifest.json"
+    original_manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+
+    # Old v1 manifest without shared_key_diagnostics restores and verifies cleanly.
+    old_manifest = dict(original_manifest)
+    old_manifest.pop("shared_key_diagnostics")
+    manifest_path.write_text(json.dumps(old_manifest, indent=2) + "\n", encoding="utf-8")
+    host_snapshot.restore(snapshot, tmp_path / "restored-old-v1")
+
+    # Tampered state on old v1 manifest is rejected.
+    bad_old_state = json.loads(json.dumps(old_manifest))
+    bad_old_state["state"]["shared_key_links"]["current_without_memory"] += 1
+    manifest_path.write_text(json.dumps(bad_old_state, indent=2) + "\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="differ from the manifest"):
+        host_snapshot.restore(snapshot, tmp_path / "reject-old-state")
+    assert not (tmp_path / "reject-old-state").exists()
+
+    # Tampered or malformed shared_key_diagnostics on new v1 manifest is rejected.
+    valid_diag = original_manifest["shared_key_diagnostics"]
+    bad_diags = [
+        None,
+        [],
+        "invalid",
+        {k: v for k, v in valid_diag.items() if k != "current_slots"},
+        {**valid_diag, "extra": 0},
+        {**valid_diag, "current_slots": True},
+        {**valid_diag, "current_slots": None},
+        {**valid_diag, "current_slots": "1"},
+        {**valid_diag, "current_slots": 1.0},
+        {**valid_diag, "current_slots": -1},
+        {**valid_diag, "current_slots": valid_diag["current_slots"] + 1},
+    ]
+    for idx, bad_diag in enumerate(bad_diags):
+        tampered = json.loads(json.dumps(original_manifest))
+        tampered["shared_key_diagnostics"] = bad_diag
+        manifest_path.write_text(json.dumps(tampered, indent=2) + "\n", encoding="utf-8")
+        reject_dir = tmp_path / f"reject-diag-{idx}"
+        with pytest.raises(ValueError, match="shared[-_]key[_ ]diagnostics"):
+            host_snapshot.restore(snapshot, reject_dir)
+        assert not reject_dir.exists()
+
+    # Restore valid new manifest and verify bank checksum tampering is still caught.
+    manifest_path.write_text(json.dumps(original_manifest, indent=2) + "\n", encoding="utf-8")
+    with (snapshot / "banks/work/mnemosyne.db").open("ab") as handle:
+        handle.write(b"tampered")
+    with pytest.raises(ValueError, match="backup checksum mismatch"):
+        host_snapshot.restore(snapshot, tmp_path / "reject-bank-checksum")
+    assert not (tmp_path / "reject-bank-checksum").exists()
+
+
+def test_snapshot_cli_roundtrip_with_unresolved_target(tmp_path, monkeypatch):
+    root = tmp_path / "data"
+    _init_snapshot_store(root)
+    with closing(sqlite3.connect(root / host_snapshot.KEYS)) as db, db:
+        db.execute("INSERT INTO shared_key_slots VALUES ('k-missing', 1, 'missing-id')")
+    backup_root = tmp_path / "backups"
+    lock_path = tmp_path / "lock"
+
+    monkeypatch.setattr(
+        "sys.argv",
+        ["host_snapshot", "snapshot", "--data", str(root), "--backup-root", str(backup_root), "--lock", str(lock_path)],
+    )
+    assert host_snapshot.main() == 0
+    snapshots = list(backup_root.iterdir())
+    assert len(snapshots) == 1
+
+    restored = tmp_path / "cli-restored"
+    monkeypatch.setattr(
+        "sys.argv",
+        ["host_snapshot", "restore", "--snapshot", str(snapshots[0]), "--into", str(restored)],
+    )
+    assert host_snapshot.main() == 0
+    manifest = json.loads((restored / "manifest.json").read_text(encoding="utf-8"))
+    assert manifest["shared_key_diagnostics"]["target_neither"] == 1

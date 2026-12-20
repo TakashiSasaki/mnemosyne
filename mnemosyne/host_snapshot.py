@@ -1,4 +1,11 @@
-"""Coordinated SQLite snapshots for a local Mnemosyne MCP deployment."""
+"""Coordinated SQLite snapshots for a local Mnemosyne MCP deployment.
+
+Manifest format ``1`` keeps ``state.shared_key_links.current_without_memory``
+unchanged as a legacy shared-DB-only (``shared/mnemosyne.db``) check for backward
+compatibility with historic snapshots. New format ``1`` snapshots additionally
+record an optional top-level ``shared_key_diagnostics`` object computed read-only
+from verified staged copies after writer locks are released.
+"""
 
 import argparse
 import contextlib
@@ -21,6 +28,16 @@ SHARED = Path("shared/mnemosyne.db")
 KEYS = Path("shared/bridge_shared_keys.db")
 MEMORY_TABLES = ("working_memory", "episodic_memory", "memory_embeddings", "facts", "kg_triples")
 KEY_ORDERS = {"shared_key_slots": "key", "shared_key_history": "key, version"}
+DIAGNOSTIC_KEYS = (
+    "current_slots",
+    "target_default_only",
+    "target_shared_only",
+    "target_both",
+    "target_neither",
+    "active_history_missing",
+    "active_history_changed_id",
+    "duplicate_active_history_keys",
+)
 
 
 @contextlib.contextmanager
@@ -76,6 +93,7 @@ def _state(root, paths, *, integrity=False):
                 }
     with _open(root / KEYS, "ro") as conn:
         conn.execute("ATTACH DATABASE ? AS memo", ((root / SHARED).as_uri() + "?mode=ro",))
+        # Legacy shared-only link check retained unchanged in state for v1 compatibility.
         state["shared_key_links"] = {
             "current_without_history": conn.execute("""
                 SELECT count(*) FROM shared_key_slots s
@@ -91,6 +109,72 @@ def _state(root, paths, *, integrity=False):
             """).fetchone()[0],
         }
     return state
+
+
+def _shared_key_diagnostics(stage):
+    """Compute read-only aggregate shared-key diagnostics from verified staged DBs.
+
+    Checks target resolution across both default (``mnemosyne.db``) and legacy
+    shared (``shared/mnemosyne.db``) working + episodic tiers without double
+    counting, ignoring named banks. Never exposes row contents or mutates data.
+    """
+    with _open(stage / KEYS, "ro") as conn:
+        conn.execute("ATTACH DATABASE ? AS default_db", ((stage / MEMORY).as_uri() + "?mode=ro",))
+        conn.execute("ATTACH DATABASE ? AS shared_db", ((stage / SHARED).as_uri() + "?mode=ro",))
+        slot_counts = conn.execute("""
+            SELECT
+                count(*),
+                coalesce(sum(CASE WHEN in_default = 1 AND in_shared = 0 THEN 1 ELSE 0 END), 0),
+                coalesce(sum(CASE WHEN in_default = 0 AND in_shared = 1 THEN 1 ELSE 0 END), 0),
+                coalesce(sum(CASE WHEN in_default = 1 AND in_shared = 1 THEN 1 ELSE 0 END), 0),
+                coalesce(sum(CASE WHEN in_default = 0 AND in_shared = 0 THEN 1 ELSE 0 END), 0),
+                coalesce(sum(CASE WHEN has_active_key_version = 0 THEN 1 ELSE 0 END), 0),
+                coalesce(sum(CASE WHEN has_active_key_version = 1 AND has_active_exact = 0 THEN 1 ELSE 0 END), 0)
+            FROM (
+                SELECT
+                    (
+                        EXISTS (SELECT 1 FROM default_db.working_memory w WHERE w.id = s.current_memory_id)
+                        OR EXISTS (SELECT 1 FROM default_db.episodic_memory e WHERE e.id = s.current_memory_id)
+                    ) AS in_default,
+                    (
+                        EXISTS (SELECT 1 FROM shared_db.working_memory w WHERE w.id = s.current_memory_id)
+                        OR EXISTS (SELECT 1 FROM shared_db.episodic_memory e WHERE e.id = s.current_memory_id)
+                    ) AS in_shared,
+                    EXISTS (
+                        SELECT 1 FROM shared_key_history h
+                        WHERE h.key = s.key AND h.version = s.version AND h.superseded_at IS NULL
+                    ) AS has_active_key_version,
+                    EXISTS (
+                        SELECT 1 FROM shared_key_history h
+                        WHERE h.key = s.key AND h.version = s.version
+                            AND h.memory_id = s.current_memory_id AND h.superseded_at IS NULL
+                    ) AS has_active_exact
+                FROM shared_key_slots s
+            )
+        """).fetchone()
+        dup_active_keys = conn.execute("""
+            SELECT count(*) FROM (
+                SELECT key FROM shared_key_history
+                WHERE superseded_at IS NULL
+                GROUP BY key
+                HAVING count(*) > 1
+            )
+        """).fetchone()[0]
+    values = (*slot_counts, dup_active_keys)
+    return {name: int(value) for name, value in zip(DIAGNOSTIC_KEYS, values, strict=True)}
+
+
+def _validate_shared_key_diagnostics(raw, expected):
+    if not isinstance(raw, dict):
+        raise ValueError("manifest shared_key_diagnostics must be an object")
+    if set(raw.keys()) != set(DIAGNOSTIC_KEYS):
+        raise ValueError("manifest shared_key_diagnostics keys differ from expected schema")
+    for key in DIAGNOSTIC_KEYS:
+        value = raw[key]
+        if type(value) is not int or value < 0:
+            raise ValueError(f"manifest shared_key_diagnostics.{key} must be a non-negative integer")
+    if raw != expected:
+        raise ValueError("restored shared-key diagnostics differ from the manifest")
 
 
 def _check_integrity(conn, rel):
@@ -164,14 +248,27 @@ def snapshot(root, destination, lock_path, timeout):
                     dst.execute("PRAGMA journal_mode=DELETE")
         if _state(stage, paths, integrity=True) != captured:
             raise ValueError("snapshot contents differ from the frozen source")
+        diagnostics = _shared_key_diagnostics(stage)
         manifest = {
             "format": 1,
             "created_at": datetime.datetime.now(datetime.timezone.utc).isoformat(),
             "files": {p.as_posix(): _file_hash(stage / p) for p in paths},
             "state": captured,
+            "shared_key_diagnostics": diagnostics,
         }
         (stage / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
     logger.info("snapshot complete path=%s databases=%d", destination, len(paths))
+    logger.info(
+        "shared_key_diagnostics current_slots=%d target_default_only=%d target_shared_only=%d "
+        "target_both=%d target_neither=%d active_history_missing=%d active_history_changed_id=%d "
+        "duplicate_active_history_keys=%d",
+        *(diagnostics[key] for key in DIAGNOSTIC_KEYS),
+    )
+    if diagnostics["target_neither"] > 0:
+        logger.warning(
+            "shared_key_diagnostics flagged unresolved_targets=%d (existing data not modified)",
+            diagnostics["target_neither"],
+        )
 
 
 def restore(snapshot_dir, destination):
@@ -188,6 +285,11 @@ def restore(snapshot_dir, destination):
                 raise ValueError(f"{rel}: backup checksum mismatch")
         if _state(stage, sorted(paths), integrity=True) != manifest["state"]:
             raise ValueError("restored memory counts or shared-key history differ from the manifest")
+        if "shared_key_diagnostics" in manifest:
+            _validate_shared_key_diagnostics(
+                manifest["shared_key_diagnostics"],
+                _shared_key_diagnostics(stage),
+            )
         shutil.copyfile(snapshot_dir / "manifest.json", stage / "manifest.json")
     logger.info("restore verified path=%s databases=%d", destination, len(paths))
 
