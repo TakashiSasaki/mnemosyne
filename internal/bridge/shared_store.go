@@ -352,12 +352,15 @@ func (s *sharedStore) hasActiveSurfaceContent(ctx context.Context, surfaceConten
 	return qErr == nil && exists == 1, true
 }
 
-func (s *sharedStore) hasActiveMemoryID(ctx context.Context, memoryID string) (exists bool, dbAvailable bool) {
+func (s *sharedStore) hasActiveMemoryID(ctx context.Context, memoryID string) (exists bool, dbAvailable bool, err error) {
 	row, hasDB, err := s.querySurfaceRowByID(ctx, memoryID)
-	if err != nil || !hasDB {
-		return false, false
+	if err != nil {
+		return false, false, err
 	}
-	return row != nil && row.Active, true
+	if !hasDB {
+		return false, false, nil
+	}
+	return row != nil && row.Active, true, nil
 }
 
 func formatSurfaceMemoryMap(row *rawSurfaceRow, slot *sharedKeySlot) map[string]any {
@@ -548,28 +551,36 @@ func (s *sharedStore) getSlotByMemoryID(ctx context.Context, memoryID string) (*
 	return slot, nil
 }
 
-func (s *sharedStore) maxHistoryVersion(ctx context.Context, key string) int {
+func (s *sharedStore) maxHistoryVersion(ctx context.Context, key string) (int, error) {
 	if s.keysDB == nil {
-		return 0
+		return 0, nil
 	}
 	var maxVer sql.NullInt64
-	_ = s.keysDB.QueryRowContext(ctx, `SELECT MAX(version) FROM shared_key_history WHERE key = ?`, key).Scan(&maxVer)
-	if maxVer.Valid {
-		return int(maxVer.Int64)
+	if err := s.keysDB.QueryRowContext(ctx, `SELECT MAX(version) FROM shared_key_history WHERE key = ?`, key).Scan(&maxVer); err != nil {
+		return 0, err
 	}
-	return 0
+	if maxVer.Valid {
+		return int(maxVer.Int64), nil
+	}
+	return 0, nil
 }
 
-func (s *sharedStore) otherKeyUsesMemoryID(ctx context.Context, excludeKey, memoryID string) bool {
-	if s.keysDB == nil || memoryID == "" {
-		return false
+func (s *sharedStore) otherKeyUsesMemoryID(ctx context.Context, excludeKey, memoryID string) (bool, error) {
+	if memoryID == "" {
+		return false, nil
+	}
+	if s == nil || s.keysDB == nil {
+		return false, errors.New("shared keys db unavailable")
 	}
 	var cnt int
 	err := s.keysDB.QueryRowContext(ctx, `
 		SELECT COUNT(*) FROM shared_key_slots
 		WHERE current_memory_id = ? AND key != ?
 	`, memoryID, excludeKey).Scan(&cnt)
-	return err == nil && cnt > 0
+	if err != nil {
+		return false, err
+	}
+	return cnt > 0, nil
 }
 
 func (s *sharedStore) recordKeyUpsert(ctx context.Context, prev *sharedKeySlot, next sharedKeySlot) error {

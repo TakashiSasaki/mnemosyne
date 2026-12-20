@@ -292,7 +292,7 @@ func New(ctx context.Context, cfg Config) (_ *Bridge, err error) {
 			return nil
 		},
 	})
-	if b.hasSharedStatsTool && cfg.SharedDBPath == "" {
+	if !cfg.UnifySharedToDefault && b.hasSharedStatsTool && cfg.SharedDBPath == "" {
 		b.ensureSharedDBDiscovered(startup)
 	}
 	return b, nil
@@ -398,7 +398,9 @@ func (b *Bridge) callTool(ctx context.Context, req *mcp.CallToolRequest) (*mcp.C
 	b.warnIfNonDefaultBank(req.Params.Name, req.Params.Arguments, callerAgent, ref)
 	if req.Params.Name == "mnemosyne_shared_remember" {
 		res, oc, shErr := b.executeSharedRemember(ctx, req, callerAgent, &responseBytes)
-		outcome = oc
+		if oc != "" {
+			outcome = oc
+		}
 		return res, shErr
 	}
 	if b.unifySharedToDefault {
@@ -451,18 +453,24 @@ func (b *Bridge) callTool(ctx context.Context, req *mcp.CallToolRequest) (*mcp.C
 func (b *Bridge) handleBackendCallError(ctx context.Context, err error, outcome *string) (*mcp.CallToolResult, error) {
 	var rpcErr *jsonrpc.Error
 	if errors.As(err, &rpcErr) {
+		if outcome != nil {
+			*outcome = "rpc_error"
+		}
 		return nil, rpcErr
 	}
-	*outcome, _, _ = failureClass(err)
+	class, _, _ := failureClass(err)
 	text := "Backend request failed or timed out. Its outcome may be unknown; the proxy did not retry the call."
 	switch {
 	case errors.Is(err, errBackendUnavailable):
-		*outcome = "backend_unavailable"
+		class = "backend_unavailable"
 		text = "Backend is unavailable. This tool call was not sent. Try again after recovery."
 	case errors.Is(err, context.DeadlineExceeded) || errors.Is(ctx.Err(), context.DeadlineExceeded):
-		*outcome = "deadline_exceeded"
+		class = "deadline_exceeded"
 	case errors.Is(err, context.Canceled) || errors.Is(ctx.Err(), context.Canceled):
-		*outcome = "canceled"
+		class = "canceled"
+	}
+	if outcome != nil {
+		*outcome = class
 	}
 	return &mcp.CallToolResult{IsError: true, Content: []mcp.Content{&mcp.TextContent{
 		Text: text,

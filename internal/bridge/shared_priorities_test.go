@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"fmt"
 	"io"
 	"log/slog"
 	"net/http"
@@ -17,13 +18,18 @@ import (
 )
 
 type sqliteSharedFixture struct {
-	mu            sync.Mutex
-	server        *httptest.Server
-	sharedDBPath  string
-	keysDBPath    string
-	db            *sql.DB
-	privateByBank map[string]map[string]map[string]any
-	getCalls      int
+	mu             sync.Mutex
+	server         *httptest.Server
+	sharedDBPath   string
+	keysDBPath     string
+	db             *sql.DB
+	privateByBank  map[string]map[string]map[string]any
+	getCalls       int
+	writeCalls     int
+	forgetCalls    []string
+	nextDefaultSeq int
+	customEnvelope map[string]any
+	customOneShot  bool
 }
 
 func newSQLiteSharedFixture(t *testing.T) *sqliteSharedFixture {
@@ -108,6 +114,29 @@ func (sf *sqliteSharedFixture) activeSharedCount(t *testing.T) int {
 	return cnt
 }
 
+func (sf *sqliteSharedFixture) setCustomResult(res map[string]any, oneShot bool) {
+	sf.mu.Lock()
+	defer sf.mu.Unlock()
+	sf.customEnvelope = map[string]any{"result": res}
+	sf.customOneShot = oneShot
+}
+
+func (sf *sqliteSharedFixture) setCustomRPCError(code int, message string, oneShot bool) {
+	sf.mu.Lock()
+	defer sf.mu.Unlock()
+	sf.customEnvelope = map[string]any{
+		"error": map[string]any{"code": code, "message": message},
+	}
+	sf.customOneShot = oneShot
+}
+
+func (sf *sqliteSharedFixture) resetCounters() {
+	sf.mu.Lock()
+	defer sf.mu.Unlock()
+	sf.writeCalls = 0
+	sf.forgetCalls = nil
+}
+
 func (sf *sqliteSharedFixture) serve(w http.ResponseWriter, r *http.Request) {
 	if r.Method == http.MethodDelete {
 		w.WriteHeader(http.StatusNoContent)
@@ -188,6 +217,15 @@ func (sf *sqliteSharedFixture) serve(w http.ResponseWriter, r *http.Request) {
 				},
 			},
 			{
+				"name":        "mnemosyne_forget",
+				"description": "Delete one private memory by exact ID.",
+				"inputSchema": map[string]any{
+					"type":       "object",
+					"properties": map[string]any{"memory_id": map[string]any{"type": "string"}, "bank": map[string]any{"type": "string"}},
+					"required":   []string{"memory_id"},
+				},
+			},
+			{
 				"name":        "mnemosyne_shared_stats",
 				"description": "Return shared surface DB path and counts.",
 				"inputSchema": map[string]any{"type": "object", "properties": map[string]any{}},
@@ -236,6 +274,24 @@ func (sf *sqliteSharedFixture) serve(w http.ResponseWriter, r *http.Request) {
 	case "tools/call":
 		name, _ := msg.Params["name"].(string)
 		args, _ := msg.Params["arguments"].(map[string]any)
+		if name == "mnemosyne_remember" || name == "mnemosyne_shared_remember" {
+			sf.mu.Lock()
+			sf.writeCalls++
+			env := sf.customEnvelope
+			if sf.customOneShot {
+				sf.customEnvelope = nil
+				sf.customOneShot = false
+			}
+			sf.mu.Unlock()
+			if env != nil {
+				out := map[string]any{"jsonrpc": "2.0", "id": msg.ID}
+				for k, v := range env {
+					out[k] = v
+				}
+				_ = json.NewEncoder(w).Encode(out)
+				return
+			}
+		}
 		var payload any
 
 		switch name {
@@ -297,6 +353,9 @@ func (sf *sqliteSharedFixture) serve(w http.ResponseWriter, r *http.Request) {
 			}
 		case "mnemosyne_shared_forget":
 			memID, _ := args["memory_id"].(string)
+			sf.mu.Lock()
+			sf.forgetCalls = append(sf.forgetCalls, memID)
+			sf.mu.Unlock()
 			res, _ := sf.db.Exec(`DELETE FROM working_memory WHERE id = ?`, memID)
 			n, _ := res.RowsAffected()
 			st := "not_found"
@@ -340,14 +399,31 @@ func (sf *sqliteSharedFixture) serve(w http.ResponseWriter, r *http.Request) {
 			if bank == "" {
 				bank = "default"
 			}
-			id := "priv_mem_001"
 			sf.mu.Lock()
+			sf.nextDefaultSeq++
+			id := fmt.Sprintf("priv_mem_%03d", sf.nextDefaultSeq)
 			if sf.privateByBank[bank] == nil {
 				sf.privateByBank[bank] = map[string]map[string]any{}
 			}
 			sf.privateByBank[bank][id] = map[string]any{"id": id, "content": c, "scope": "global", "memory_store": "working"}
 			sf.mu.Unlock()
 			payload = map[string]any{"status": "stored", "memory_id": id, "content_preview": c, "bank": bank}
+		case "mnemosyne_forget":
+			memID, _ := args["memory_id"].(string)
+			bank, _ := args["bank"].(string)
+			if bank == "" {
+				bank = "default"
+			}
+			sf.mu.Lock()
+			sf.forgetCalls = append(sf.forgetCalls, memID)
+			_, existed := sf.privateByBank[bank][memID]
+			delete(sf.privateByBank[bank], memID)
+			sf.mu.Unlock()
+			st := "not_found"
+			if existed {
+				st = "deleted"
+			}
+			payload = map[string]any{"status": st, "memory_id": memID}
 		case "mnemosyne_get":
 			sf.mu.Lock()
 			sf.getCalls++

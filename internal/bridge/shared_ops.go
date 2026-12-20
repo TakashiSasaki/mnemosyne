@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"math"
 	"strings"
 	"time"
@@ -38,21 +39,20 @@ func jsonToolResult(payload map[string]any, isError bool) *mcp.CallToolResult {
 }
 
 func structuredRejectionResult(toolName, status, errorCode, field, message string, isWrite bool, extra map[string]any) *mcp.CallToolResult {
-	payload := map[string]any{
-		"ok":         false,
-		"status":     status,
-		"error_code": errorCode,
-		"error":      message,
-		"tool":       toolName,
+	payload := map[string]any{}
+	for k, v := range extra {
+		payload[k] = v
 	}
+	payload["ok"] = false
+	payload["status"] = status
+	payload["error_code"] = errorCode
+	payload["error"] = message
+	payload["tool"] = toolName
 	if isWrite {
 		payload["stored"] = false
 	}
 	if field != "" {
 		payload["field"] = field
-	}
-	for k, v := range extra {
-		payload[k] = v
 	}
 	return jsonToolResult(payload, true)
 }
@@ -407,7 +407,7 @@ func (b *Bridge) callSharedGet(ctx context.Context, req *mcp.CallToolRequest) (*
 			Meta:      legacyMeta(req.Params.Meta),
 		})
 		if callErr != nil {
-			var oc string
+			oc := "rpc_error"
 			res, hErr := b.handleBackendCallError(ctx, callErr, &oc)
 			outcome = oc
 			return res, hErr
@@ -525,7 +525,7 @@ func (b *Bridge) interceptGetIfShared(ctx context.Context, rawArgs json.RawMessa
 			Arguments: json.RawMessage(getArgs),
 		})
 		if callErr != nil {
-			var oc string
+			oc := "rpc_error"
 			res, _ := b.handleBackendCallError(ctx, callErr, &oc)
 			return res, true
 		}
@@ -565,7 +565,7 @@ func (b *Bridge) interceptGetIfShared(ctx context.Context, rawArgs json.RawMessa
 }
 
 func (b *Bridge) ensureSharedDBDiscovered(ctx context.Context) {
-	if b == nil || b.sharedStore == nil || b.sharedStore.getSharedDBPath() != "" || !b.hasSharedStatsTool || b.backend == nil {
+	if b == nil || b.unifySharedToDefault || b.sharedStore == nil || b.sharedStore.getSharedDBPath() != "" || !b.hasSharedStatsTool || b.backend == nil {
 		return
 	}
 	probeCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
@@ -885,8 +885,10 @@ func (b *Bridge) executeSharedRemember(ctx context.Context, req *mcp.CallToolReq
 		if metaNormalized {
 			base["metadata_normalized"] = true
 		}
-		if sharedDB := b.sharedStore.getSharedDBPath(); sharedDB != "" && base["shared_db"] == nil {
-			base["shared_db"] = sharedDB
+		if b.sharedStore != nil {
+			if sharedDB := b.sharedStore.getSharedDBPath(); sharedDB != "" && base["shared_db"] == nil {
+				base["shared_db"] = sharedDB
+			}
 		}
 		return base
 	}
@@ -925,7 +927,7 @@ func (b *Bridge) executeSharedRemember(ctx context.Context, req *mcp.CallToolReq
 		})
 		*responseBytes = len(rawResp)
 		if err != nil {
-			var outcome string
+			outcome := "rpc_error"
 			res, hErr := b.handleBackendCallError(ctx, err, &outcome)
 			return res, outcome, hErr
 		}
@@ -933,30 +935,19 @@ func (b *Bridge) executeSharedRemember(ctx context.Context, req *mcp.CallToolReq
 		if err != nil {
 			return nil, "rpc_error", err
 		}
-		payload, ok := decodeSingleJSONPayload(res)
-		if !ok {
-			if res.IsError {
-				return res, "tool_error", nil
-			}
-			return res, "ok", nil
+		v := validateSharedWriteResult(res, b.unifySharedToDefault)
+		if rejection := sharedWriteRejectionResult(toolName, v); rejection != nil {
+			return rejection, "tool_error", nil
 		}
-		if errMsg, hasErr := payload["error"].(string); hasErr && errMsg != "" {
-			return structuredRejectionResult(toolName, "error", classifyUpstreamErrorCode(errMsg), "", errMsg, true, payload), "tool_error", nil
+		if !b.unifySharedToDefault && v.sharedDB != "" && b.sharedStore != nil {
+			b.sharedStore.setSharedDBPathIfEmpty(v.sharedDB)
 		}
-		if payload["status"] == "filtered_shared" {
-			return structuredRejectionResult(toolName, "filtered_shared", "WRITE_POLICY_FILTERED", "content",
-				"shared memory write was rejected by upstream write admission policy", true, payload), "tool_error", nil
-		}
-		if dbPath, _ := payload["shared_db"].(string); dbPath != "" && b.sharedStore != nil {
-			b.sharedStore.setSharedDBPathIfEmpty(dbPath)
-		}
-		memID, _ := payload["memory_id"].(string)
 		revStatus := "created"
 		if existedBefore {
 			revStatus = "unchanged"
 		}
-		buildSuccessPayload(payload, memID, revStatus)
-		return jsonToolResult(payload, false), "ok", nil
+		buildSuccessPayload(v.payload, v.memoryID, revStatus)
+		return jsonToolResult(v.payload, false), "ok", nil
 	}
 
 	// 8B. Keyed path (Priority 3: idempotent upsert, single active entry per key, optimistic concurrency)
@@ -974,7 +965,7 @@ func (b *Bridge) executeSharedRemember(ctx context.Context, req *mcp.CallToolReq
 			"failed to read shared key state", true, nil), "tool_error", nil
 	}
 	if !b.unifySharedToDefault && slot != nil {
-		if active, hasDB := b.sharedStore.hasActiveMemoryID(ctx, slot.CurrentMemoryID); hasDB && !active {
+		if active, hasDB, dbErr := b.sharedStore.hasActiveMemoryID(ctx, slot.CurrentMemoryID); dbErr == nil && hasDB && !active {
 			b.sharedStore.retireByMemoryID(ctx, slot.CurrentMemoryID)
 			slot = nil
 		}
@@ -1059,7 +1050,11 @@ func (b *Bridge) executeSharedRemember(ctx context.Context, req *mcp.CallToolReq
 		}
 		createdAt = slot.CreatedAt
 	} else {
-		maxHist := b.sharedStore.maxHistoryVersion(ctx, key)
+		maxHist, err := b.sharedStore.maxHistoryVersion(ctx, key)
+		if err != nil {
+			return structuredRejectionResult(toolName, "error", "SHARED_STORE_ERROR", "",
+				"failed to read shared key history", true, nil), "tool_error", nil
+		}
 		nextVer = maxHist + 1
 	}
 
@@ -1072,20 +1067,22 @@ func (b *Bridge) executeSharedRemember(ctx context.Context, req *mcp.CallToolReq
 		metaObj["updated_by"] = updatedBy
 	}
 
-	candidateID := computeUpstreamSurfaceID(trimmed)
-	existedUnowned := false
-	if exists, hasDB := b.sharedStore.hasActiveMemoryID(ctx, candidateID); hasDB && exists {
-		if slot == nil || slot.CurrentMemoryID != candidateID {
-			existedUnowned = true
+	var candidateID string
+	candidateOwnershipSafe := true
+	if !b.unifySharedToDefault {
+		candidateID = computeUpstreamSurfaceID(trimmed)
+		// In non-unified mode, upstream's deterministic sf_<sha256> PK collides if an active
+		// owned row already holds the identical normalized hash (e.g. changing kind or casing/whitespace).
+		// Reject non-destructively rather than pre-forgetting before replacement is guaranteed.
+		if slot != nil && slot.CurrentMemoryID == candidateID {
+			return structuredRejectionResult(toolName, "error", "SAME_ID_REPLACEMENT_UNSUPPORTED", "content",
+				"cannot safely replace an existing non-unified shared entry in place when only kind or casing/whitespace changes (same content-addressed memory_id); update with distinct text or delete and recreate explicitly",
+				true, map[string]any{"key": key, "current_memory_id": slot.CurrentMemoryID, "current_version": slot.Version}), "rejected_precheck", nil
 		}
-	}
-
-	// Handle rare case where kind/casing changed while normalized body hash stayed identical:
-	// forget old row before insert so upstream SQLite PK doesn't collide when _find_duplicate misses.
-	preForgotOld := false
-	if slot != nil && slot.CurrentMemoryID == candidateID && slot.OwnedMemoryID && !b.sharedStore.otherKeyUsesMemoryID(ctx, key, slot.CurrentMemoryID) {
-		b.callUpstreamSharedForget(ctx, slot.CurrentMemoryID)
-		preForgotOld = true
+		exists, hasDB, err := b.sharedStore.hasActiveMemoryID(ctx, candidateID)
+		if err != nil || !hasDB || (exists && (slot == nil || slot.CurrentMemoryID != candidateID)) {
+			candidateOwnershipSafe = false
+		}
 	}
 
 	upstreamTool := toolName
@@ -1114,15 +1111,7 @@ func (b *Bridge) executeSharedRemember(ctx context.Context, req *mcp.CallToolReq
 	})
 	*responseBytes = len(rawResp)
 	if callErr != nil {
-		if preForgotOld && slot != nil {
-			// Best-effort restore of previous row if upstream call failed after pre-forget.
-			restoreArgs, _ := json.Marshal(map[string]any{"content": slot.Body, "kind": slot.Kind, "importance": slot.Importance})
-			if b.unifySharedToDefault {
-				restoreArgs, _ = json.Marshal(map[string]any{"bank": "default", "content": slot.Content, "source": "surface_manual", "importance": slot.Importance, "scope": "global"})
-			}
-			_, _ = b.backend.call(ctx, "tools/call", upstreamTool, &mcp.CallToolParams{Name: upstreamTool, Arguments: json.RawMessage(restoreArgs)})
-		}
-		var outcome string
+		outcome := "rpc_error"
 		res, hErr := b.handleBackendCallError(ctx, callErr, &outcome)
 		return res, outcome, hErr
 	}
@@ -1131,38 +1120,25 @@ func (b *Bridge) executeSharedRemember(ctx context.Context, req *mcp.CallToolReq
 	if decErr != nil {
 		return nil, "rpc_error", decErr
 	}
-	payload, ok := decodeSingleJSONPayload(res)
-	if !ok {
-		return res, "tool_error", nil
+	v := validateSharedWriteResult(res, b.unifySharedToDefault)
+	if rejection := sharedWriteRejectionResult(toolName, v); rejection != nil {
+		return rejection, "tool_error", nil
 	}
-	if errMsg, hasErr := payload["error"].(string); hasErr && errMsg != "" {
-		return structuredRejectionResult(toolName, "error", classifyUpstreamErrorCode(errMsg), "", errMsg, true, payload), "tool_error", nil
+
+	if !b.unifySharedToDefault && v.sharedDB != "" {
+		b.sharedStore.setSharedDBPathIfEmpty(v.sharedDB)
 	}
-	if payload["status"] == "filtered_shared" || payload["status"] == "filtered" {
-		if preForgotOld && slot != nil {
-			restoreArgs, _ := json.Marshal(map[string]any{"content": slot.Body, "kind": slot.Kind, "importance": slot.Importance})
-			if b.unifySharedToDefault {
-				restoreArgs, _ = json.Marshal(map[string]any{"bank": "default", "content": slot.Content, "source": "surface_manual", "importance": slot.Importance, "scope": "global"})
-			}
-			_, _ = b.backend.call(ctx, "tools/call", upstreamTool, &mcp.CallToolParams{Name: upstreamTool, Arguments: json.RawMessage(restoreArgs)})
+
+	newMemID := v.memoryID
+	ownedNewID := true
+	if slot != nil && slot.CurrentMemoryID == newMemID {
+		ownedNewID = slot.OwnedMemoryID
+	} else {
+		if !b.unifySharedToDefault && !candidateOwnershipSafe {
+			ownedNewID = false
 		}
-		return structuredRejectionResult(toolName, "filtered_shared", "WRITE_POLICY_FILTERED", "content",
-			"shared memory write was rejected by upstream write admission policy", true, payload), "tool_error", nil
-	}
-
-	if dbPath, _ := payload["shared_db"].(string); dbPath != "" {
-		b.sharedStore.setSharedDBPathIfEmpty(dbPath)
-	}
-
-	newMemID, _ := payload["memory_id"].(string)
-	if newMemID == "" {
-		newMemID = candidateID
-	}
-
-	// Retire superseded working_memory row so active count stays 1 and stale text never surfaces in recall.
-	if slot != nil && !preForgotOld && slot.CurrentMemoryID != "" && slot.CurrentMemoryID != newMemID {
-		if slot.OwnedMemoryID && !b.sharedStore.otherKeyUsesMemoryID(ctx, key, slot.CurrentMemoryID) {
-			b.callUpstreamSharedForget(ctx, slot.CurrentMemoryID)
+		if otherUsed, err := b.sharedStore.otherKeyUsesMemoryID(ctx, key, newMemID); err != nil || otherUsed {
+			ownedNewID = false
 		}
 	}
 
@@ -1177,17 +1153,26 @@ func (b *Bridge) executeSharedRemember(ctx context.Context, req *mcp.CallToolReq
 		Importance:      importance,
 		Veracity:        veracity,
 		MetadataJSON:    string(metaBytes),
-		OwnedMemoryID:   !existedUnowned,
+		OwnedMemoryID:   ownedNewID,
 		WrittenBy:       writtenBy,
 		UpdatedBy:       updatedBy,
 		CreatedAt:       createdAt,
 		UpdatedAt:       nowStr,
 	}
+	// Publish key index BEFORE retiring prior owned row so index-write failure never destroys existing state.
 	if err := b.sharedStore.recordKeyUpsert(ctx, slot, nextSlot); err != nil {
 		return structuredRejectionResult(toolName, "error", "SHARED_STORE_ERROR", "",
 			"stored shared memory but failed to update key index", true, map[string]any{"memory_id": newMemID}), "tool_error", nil
 	}
 
+	// Retire superseded working_memory row only after the replacement key revision is durably indexed.
+	if slot != nil && slot.CurrentMemoryID != "" && slot.CurrentMemoryID != newMemID {
+		if otherUsed, err := b.sharedStore.otherKeyUsesMemoryID(ctx, key, slot.CurrentMemoryID); slot.OwnedMemoryID && err == nil && !otherUsed {
+			b.callUpstreamSharedForget(ctx, slot.CurrentMemoryID)
+		}
+	}
+
+	payload := v.payload
 	payload["key"] = key
 	payload["version"] = nextVer
 	payload["get_by_key_arguments"] = map[string]any{"key": key}
@@ -1199,48 +1184,235 @@ func (b *Bridge) executeSharedRemember(ctx context.Context, req *mcp.CallToolReq
 	return jsonToolResult(payload, false), "ok", nil
 }
 
-func decodeSingleJSONPayload(res *mcp.CallToolResult) (map[string]any, bool) {
-	if res == nil || len(res.Content) != 1 {
-		return nil, false
-	}
-	tc, ok := res.Content[0].(*mcp.TextContent)
-	if !ok {
-		return nil, false
-	}
-	raw := bytes.TrimSpace([]byte(tc.Text))
-	if len(raw) == 0 || raw[0] != '{' {
+type sharedWriteVerdict int
+
+const (
+	sharedWriteVerdictStored sharedWriteVerdict = iota
+	sharedWriteVerdictFiltered
+	sharedWriteVerdictRejected
+	sharedWriteVerdictUnknown
+)
+
+type sharedWriteValidation struct {
+	verdict      sharedWriteVerdict
+	payload      map[string]any
+	memoryID     string
+	sharedDB     string
+	errorCode    string
+	errorMessage string
+}
+
+func decodeSingleJSONObjectBytes(raw []byte) (map[string]any, bool) {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || trimmed[0] != '{' {
 		return nil, false
 	}
 	var payload map[string]any
-	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec := json.NewDecoder(bytes.NewReader(trimmed))
 	dec.UseNumber()
 	if err := dec.Decode(&payload); err != nil || payload == nil {
+		return nil, false
+	}
+	var trailing any
+	if err := dec.Decode(&trailing); err != io.EOF {
 		return nil, false
 	}
 	return payload, true
 }
 
-func classifyUpstreamErrorCode(errMsg string) string {
+func jsonValuesEqual(a, b any) bool {
+	if a == nil || b == nil {
+		return a == b
+	}
+	switch av := a.(type) {
+	case string, bool, json.Number:
+		return av == b
+	default:
+		ab, errA := json.Marshal(a)
+		bb, errB := json.Marshal(b)
+		return errA == nil && errB == nil && bytes.Equal(ab, bb)
+	}
+}
+
+func structuredContentConsistent(textPayload, structPayload map[string]any) bool {
+	if structPayload == nil {
+		return true
+	}
+	for _, k := range []string{"status", "memory_id", "error", "error_code", "ok", "stored", "message"} {
+		tv, tHas := textPayload[k]
+		sv, sHas := structPayload[k]
+		if tHas != sHas || (tHas && !jsonValuesEqual(tv, sv)) {
+			return false
+		}
+	}
+	for k, sv := range structPayload {
+		if tv, tHas := textPayload[k]; tHas && !jsonValuesEqual(tv, sv) {
+			return false
+		}
+	}
+	return true
+}
+
+func strictJSONString(m map[string]any, key string) (val string, present, ok bool) {
+	raw, exists := m[key]
+	if !exists {
+		return "", false, true
+	}
+	s, isStr := raw.(string)
+	return s, true, isStr
+}
+
+func strictJSONBool(m map[string]any, key string) (val, present, ok bool) {
+	raw, exists := m[key]
+	if !exists {
+		return false, false, true
+	}
+	b, isBool := raw.(bool)
+	return b, true, isBool
+}
+
+func validateSharedWriteResult(res *mcp.CallToolResult, unifyToDefault bool) sharedWriteValidation {
+	unknown := sharedWriteValidation{
+		verdict:      sharedWriteVerdictUnknown,
+		errorCode:    "BACKEND_OUTCOME_UNKNOWN",
+		errorMessage: "backend returned an ambiguous or malformed response; write outcome is unknown",
+	}
+	if res == nil || len(res.Content) != 1 {
+		return unknown
+	}
+	tc, ok := res.Content[0].(*mcp.TextContent)
+	if !ok {
+		return unknown
+	}
+	payload, ok := decodeSingleJSONObjectBytes([]byte(tc.Text))
+	if !ok {
+		return unknown
+	}
+	if res.StructuredContent != nil {
+		rawStruct, isRaw := res.StructuredContent.(json.RawMessage)
+		if !isRaw {
+			return unknown
+		}
+		structPayload, structOK := decodeSingleJSONObjectBytes(rawStruct)
+		if !structOK || !structuredContentConsistent(payload, structPayload) {
+			return unknown
+		}
+	}
+
+	statusStr, _, statusOK := strictJSONString(payload, "status")
+	errStr, hasErrField, errOK := strictJSONString(payload, "error")
+	errCodeStr, _, errCodeOK := strictJSONString(payload, "error_code")
+	memIDStr, _, memIDOK := strictJSONString(payload, "memory_id")
+	sharedDB, _, sharedDBOK := strictJSONString(payload, "shared_db")
+	okBool, hasOK, okFieldOK := strictJSONBool(payload, "ok")
+	storedBool, hasStored, storedFieldOK := strictJSONBool(payload, "stored")
+	if !statusOK || !errOK || !errCodeOK || !memIDOK || !sharedDBOK || !okFieldOK || !storedFieldOK {
+		return unknown
+	}
+
+	hasNonEmptyErr := strings.TrimSpace(errStr) != ""
+	hasNonEmptyErrCode := strings.TrimSpace(errCodeStr) != ""
+
+	if statusStr == "filtered" || statusStr == "filtered_shared" {
+		if hasNonEmptyErr || (hasErrField && errStr != "") || hasNonEmptyErrCode || (hasOK && okBool) || (hasStored && storedBool) || memIDStr != "" {
+			return unknown
+		}
+		return sharedWriteValidation{
+			verdict:      sharedWriteVerdictFiltered,
+			errorCode:    "WRITE_POLICY_FILTERED",
+			errorMessage: "shared memory write was rejected by upstream write admission policy",
+		}
+	}
+
+	if hasNonEmptyErr {
+		if statusStr == "stored" || statusStr == "stored_shared" || (hasOK && okBool) || (hasStored && storedBool) {
+			return unknown
+		}
+		code, safeMsg, known := sanitizeUpstreamError(errStr)
+		if !known {
+			return unknown
+		}
+		return sharedWriteValidation{
+			verdict:      sharedWriteVerdictRejected,
+			errorCode:    code,
+			errorMessage: safeMsg,
+		}
+	}
+	if hasErrField && errStr != "" {
+		return unknown
+	}
+
+	expectedStatus := "stored_shared"
+	if unifyToDefault {
+		expectedStatus = "stored"
+	}
+	if res.IsError || statusStr != expectedStatus ||
+		memIDStr == "" || strings.IndexFunc(memIDStr, unicode.IsSpace) >= 0 ||
+		hasNonEmptyErrCode || (hasOK && !okBool) || (hasStored && !storedBool) {
+		return unknown
+	}
+
+	return sharedWriteValidation{
+		verdict:  sharedWriteVerdictStored,
+		payload:  payload,
+		memoryID: memIDStr,
+		sharedDB: sharedDB,
+	}
+}
+
+func sharedWriteRejectionResult(toolName string, v sharedWriteValidation) *mcp.CallToolResult {
+	switch v.verdict {
+	case sharedWriteVerdictStored:
+		return nil
+	case sharedWriteVerdictFiltered:
+		return structuredRejectionResult(toolName, "filtered_shared", "WRITE_POLICY_FILTERED", "content", v.errorMessage, true, nil)
+	default:
+		code := v.errorCode
+		if code == "" {
+			code = "BACKEND_OUTCOME_UNKNOWN"
+		}
+		return structuredRejectionResult(toolName, "error", code, "", v.errorMessage, true, nil)
+	}
+}
+
+func sanitizeUpstreamError(errMsg string) (code, safeMessage string, known bool) {
 	lower := strings.ToLower(strings.TrimSpace(errMsg))
 	switch {
-	case lower == "memory_not_found" || strings.Contains(lower, "not found"):
+	case lower == "memory_not_found" || lower == "memory not found":
+		return "MEMORY_NOT_FOUND", "memory not found", true
+	case lower == "validation_failed":
+		return "VALIDATION_FAILED", "upstream validation failed", true
+	case strings.Contains(lower, "kind must be one of"):
+		return "INVALID_KIND", "kind must be one of: meta, preference, correction, identity", true
+	case strings.Contains(lower, "veracity"):
+		return "INVALID_VERACITY", "invalid veracity value rejected by upstream", true
+	case strings.Contains(lower, "raw conversation content"):
+		return "RAW_CONVERSATION_NOT_ALLOWED", "raw conversation content is not allowed in shared memory", true
+	case lower == "content is required":
+		return "REQUIRED_FIELD_MISSING", "content is required", true
+	case lower == "metadata must be an object":
+		return "INVALID_ARGUMENT", "metadata must be an object", true
+	case strings.Contains(lower, "conflicts with the authenticated identity"):
+		return "IDENTITY_CONFLICT", "request conflicts with the authenticated identity", true
+	default:
+		return "BACKEND_OUTCOME_UNKNOWN", "backend rejected or failed the shared memory write; outcome is unknown", false
+	}
+}
+
+func classifyUpstreamErrorCode(errMsg string) string {
+	if code, _, known := sanitizeUpstreamError(errMsg); known {
+		return code
+	}
+	lower := strings.ToLower(strings.TrimSpace(errMsg))
+	switch {
+	case strings.Contains(lower, "not found"):
 		return "MEMORY_NOT_FOUND"
 	case lower == "batch_validation_failed":
 		return "BATCH_VALIDATION_FAILED"
 	case lower == "batch_failed":
 		return "BATCH_FAILED"
-	case lower == "validation_failed":
-		return "VALIDATION_FAILED"
-	case strings.Contains(lower, "kind must be one of"):
-		return "INVALID_KIND"
-	case strings.Contains(lower, "veracity"):
-		return "INVALID_VERACITY"
-	case strings.Contains(lower, "raw conversation content"):
-		return "RAW_CONVERSATION_NOT_ALLOWED"
 	case strings.Contains(lower, "is required"):
 		return "REQUIRED_FIELD_MISSING"
-	case strings.Contains(lower, "conflicts with the authenticated identity"):
-		return "IDENTITY_CONFLICT"
 	default:
 		return "INVALID_ARGUMENT"
 	}
