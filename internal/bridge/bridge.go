@@ -414,12 +414,18 @@ func (b *Bridge) callTool(ctx context.Context, req *mcp.CallToolRequest) (*mcp.C
 		}
 	}
 	if req.Params.Name == "mnemosyne_get" {
-		if intercepted, handled := b.interceptGetIfShared(ctx, req.Params.Arguments); handled {
-			outcome = "ok"
-			if intercepted.IsError {
-				outcome = "rejected_precheck"
+		if intercepted, oc, handled, intErr := b.interceptGetIfShared(ctx, req); handled {
+			switch {
+			case oc != "":
+				outcome = oc
+			case intErr != nil:
+				outcome = "rpc_error"
+			case intercepted != nil && intercepted.IsError:
+				outcome = "tool_error"
+			default:
+				outcome = "ok"
 			}
-			return intercepted, nil
+			return intercepted, intErr
 		}
 	}
 

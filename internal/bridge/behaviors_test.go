@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"log/slog"
 	"net/http"
@@ -18,12 +19,13 @@ import (
 )
 
 type mnemosyneFixture struct {
-	mu           sync.Mutex
-	server       *httptest.Server
-	lastArgs     map[string]map[string]any
-	recallByQ    map[string][]map[string]any
-	getByID      map[string]map[string]any
-	sharedStored []map[string]any
+	mu              sync.Mutex
+	server          *httptest.Server
+	lastArgs        map[string]map[string]any
+	recallByQ       map[string][]map[string]any
+	getByID         map[string]map[string]any
+	sharedStored    []map[string]any
+	nextRememberSeq int
 }
 
 func newMnemosyneFixture(t *testing.T) *mnemosyneFixture {
@@ -153,17 +155,56 @@ func (mf *mnemosyneFixture) serve(w http.ResponseWriter, r *http.Request) {
 		switch name {
 		case "mnemosyne_remember":
 			content, _ := args["content"].(string)
+			bank, _ := args["bank"].(string)
+			if bank == "" {
+				bank = "default"
+			}
+			scope, _ := args["scope"].(string)
+			if scope == "" {
+				scope = "global"
+			}
+			metaBytes, _ := json.Marshal(args["metadata"])
+			if args["metadata"] == nil {
+				metaBytes = []byte("{}")
+			}
 			runes := []rune(content)
 			preview := content
 			if len(runes) > 100 {
 				preview = string(runes[:100])
 			}
+			mf.mu.Lock()
+			if mf.nextRememberSeq == 0 {
+				mf.nextRememberSeq = 123
+			} else {
+				mf.nextRememberSeq++
+			}
+			memID := fmt.Sprintf("mem_%d", mf.nextRememberSeq)
+			mf.getByID[memID] = map[string]any{
+				"id":           memID,
+				"content":      content,
+				"metadata":     string(metaBytes),
+				"bank":         bank,
+				"scope":        scope,
+				"memory_store": "working",
+			}
+			mf.mu.Unlock()
 			payload = map[string]any{
 				"status":          "stored",
-				"memory_id":       "mem_123",
+				"memory_id":       memID,
 				"content_preview": preview,
-				"bank":            "default",
+				"bank":            bank,
 			}
+		case "mnemosyne_forget":
+			id, _ := args["memory_id"].(string)
+			mf.mu.Lock()
+			_, existed := mf.getByID[id]
+			delete(mf.getByID, id)
+			mf.mu.Unlock()
+			st := "not_found"
+			if existed {
+				st = "deleted"
+			}
+			payload = map[string]any{"status": st, "memory_id": id}
 		case "mnemosyne_shared_remember":
 			content, _ := args["content"].(string)
 			kind, _ := args["kind"].(string)

@@ -361,6 +361,22 @@ func validateSharedKey(raw string) (string, string) {
 	return trimmed, ""
 }
 
+func decodeArgsObject(raw json.RawMessage) (map[string]any, bool) {
+	if len(bytes.TrimSpace(raw)) == 0 {
+		return map[string]any{}, true
+	}
+	var args map[string]any
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.UseNumber()
+	if err := dec.Decode(&args); err != nil {
+		return nil, false
+	}
+	if args == nil {
+		args = map[string]any{}
+	}
+	return args, true
+}
+
 // callSharedGet handles mnemosyne_shared_get (Priority 1 & Priority 3).
 func (b *Bridge) callSharedGet(ctx context.Context, req *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
 	start := time.Now()
@@ -370,17 +386,10 @@ func (b *Bridge) callSharedGet(ctx context.Context, req *mcp.CallToolRequest) (*
 			"duration_ms", time.Since(start).Milliseconds(), "outcome", outcome, "backend_result_bytes", 0)
 	}()
 
-	var args map[string]any
-	if len(bytes.TrimSpace(req.Params.Arguments)) > 0 {
-		dec := json.NewDecoder(bytes.NewReader(req.Params.Arguments))
-		dec.UseNumber()
-		if err := dec.Decode(&args); err != nil {
-			outcome = "rejected_precheck"
-			return structuredRejectionResult("mnemosyne_shared_get", "error", "INVALID_JSON", "", "arguments must be a valid JSON object", false, nil), nil
-		}
-	}
-	if args == nil {
-		args = map[string]any{}
+	args, ok := decodeArgsObject(req.Params.Arguments)
+	if !ok {
+		outcome = "rejected_precheck"
+		return structuredRejectionResult("mnemosyne_shared_get", "error", "INVALID_JSON", "", "arguments must be a valid JSON object", false, nil), nil
 	}
 
 	memID, _, memIDOK := parseStrictStringArg(args, "memory_id")
@@ -423,6 +432,12 @@ func (b *Bridge) callSharedGet(ctx context.Context, req *mcp.CallToolRequest) (*
 		return res, nil
 	}
 
+	if b.unifySharedToDefault && keyVal != "" {
+		res, oc, err := b.callUnifiedGetByKey(ctx, "mnemosyne_shared_get", keyVal, includeHistory, req.Params.Meta)
+		outcome = oc
+		return res, err
+	}
+
 	if b.sharedStore == nil {
 		outcome = "tool_error"
 		return structuredRejectionResult("mnemosyne_shared_get", "error", "SHARED_STORE_UNAVAILABLE", "",
@@ -451,18 +466,11 @@ func (b *Bridge) callSharedGet(ctx context.Context, req *mcp.CallToolRequest) (*
 }
 
 // interceptGetIfShared handles shared-surface routing and argument validation for mnemosyne_get.
-// Returns (nil, false) when the call should proceed to the private tenant bank on the backend.
-func (b *Bridge) interceptGetIfShared(ctx context.Context, rawArgs json.RawMessage) (*mcp.CallToolResult, bool) {
-	var args map[string]any
-	if len(bytes.TrimSpace(rawArgs)) > 0 {
-		dec := json.NewDecoder(bytes.NewReader(rawArgs))
-		dec.UseNumber()
-		if err := dec.Decode(&args); err != nil {
-			return structuredRejectionResult("mnemosyne_get", "error", "INVALID_JSON", "", "arguments must be a valid JSON object", false, nil), true
-		}
-	}
-	if args == nil {
-		args = map[string]any{}
+// Returns (nil, "", false, nil) when the call should proceed to the private tenant bank on the backend.
+func (b *Bridge) interceptGetIfShared(ctx context.Context, req *mcp.CallToolRequest) (*mcp.CallToolResult, string, bool, error) {
+	args, ok := decodeArgsObject(req.Params.Arguments)
+	if !ok {
+		return structuredRejectionResult("mnemosyne_get", "error", "INVALID_JSON", "", "arguments must be a valid JSON object", false, nil), "rejected_precheck", true, nil
 	}
 
 	memID, _, memIDOK := parseStrictStringArg(args, "memory_id")
@@ -470,7 +478,7 @@ func (b *Bridge) interceptGetIfShared(ctx context.Context, rawArgs json.RawMessa
 	storeVal, storePresent, storeOK := parseStrictStringArg(args, "store")
 	bankVal, _, bankOK := parseStrictStringArg(args, "bank")
 	if !memIDOK || !keyOK || !storeOK || !bankOK {
-		return structuredRejectionResult("mnemosyne_get", "error", "INVALID_ARGUMENT", "", "memory_id, key, store, and bank must be strings", false, nil), true
+		return structuredRejectionResult("mnemosyne_get", "error", "INVALID_ARGUMENT", "", "memory_id, key, store, and bank must be strings", false, nil), "rejected_precheck", true, nil
 	}
 
 	memID = strings.TrimSpace(memID)
@@ -485,17 +493,17 @@ func (b *Bridge) interceptGetIfShared(ctx context.Context, rawArgs json.RawMessa
 			fmt.Sprintf("invalid store %q: store must be one of: private, surface", storeVal), false, map[string]any{
 				"received":       storeVal,
 				"allowed_values": AllowedStoreValues,
-			}), true
+			}), "rejected_precheck", true, nil
 	}
 
 	if memID == "" && keyVal == "" {
 		return structuredRejectionResult("mnemosyne_get", "error", "INVALID_ARGUMENT", "memory_id",
-			"memory_id is required (or pass key with store='surface')", false, nil), true
+			"memory_id is required (or pass key with store='surface')", false, nil), "rejected_precheck", true, nil
 	}
 
 	if keyVal != "" && storeNorm == "private" {
 		return structuredRejectionResult("mnemosyne_get", "error", "INVALID_ARGUMENT", "key",
-			"key lookup on mnemosyne_get is only supported for shared surface (store='surface'); for private canonical slots use mnemosyne_recall_canonical", false, nil), true
+			"key lookup on mnemosyne_get is only supported for shared surface (store='surface'); for private canonical slots use mnemosyne_recall_canonical", false, nil), "rejected_precheck", true, nil
 	}
 
 	routeToSurface := false
@@ -508,6 +516,8 @@ func (b *Bridge) interceptGetIfShared(ctx context.Context, rawArgs json.RawMessa
 	case bankLower == "surface" || bankLower == "shared":
 		routeToSurface = true
 		deprecatedBankAlias = true
+	case b.unifySharedToDefault && bankLower == "default" && keyVal != "":
+		routeToSurface = true
 	case bankTrim == "" && keyVal != "":
 		routeToSurface = true
 	case bankTrim == "" && strings.HasPrefix(memID, "sf_"):
@@ -515,7 +525,7 @@ func (b *Bridge) interceptGetIfShared(ctx context.Context, rawArgs json.RawMessa
 	}
 
 	if !routeToSurface {
-		return nil, false
+		return nil, "", false, nil
 	}
 
 	if b.unifySharedToDefault && keyVal == "" {
@@ -523,22 +533,40 @@ func (b *Bridge) interceptGetIfShared(ctx context.Context, rawArgs json.RawMessa
 		rawResp, callErr := b.backend.call(ctx, "tools/call", "mnemosyne_get", &mcp.CallToolParams{
 			Name:      "mnemosyne_get",
 			Arguments: json.RawMessage(getArgs),
+			Meta:      legacyMeta(req.Params.Meta),
 		})
 		if callErr != nil {
 			oc := "rpc_error"
-			res, _ := b.handleBackendCallError(ctx, callErr, &oc)
-			return res, true
+			res, hErr := b.handleBackendCallError(ctx, callErr, &oc)
+			return res, oc, true, hErr
 		}
 		res, decErr := b.decodeToolResult("mnemosyne_get", rawResp)
 		if decErr != nil {
-			return structuredRejectionResult("mnemosyne_get", "error", "BACKEND_DECODE_ERROR", "", decErr.Error(), false, nil), true
+			return nil, "rpc_error", true, decErr
 		}
-		return res, true
+		oc := "ok"
+		if res.IsError {
+			oc = "tool_error"
+		}
+		return res, oc, true, nil
+	}
+
+	if b.unifySharedToDefault && keyVal != "" {
+		res, oc, err := b.callUnifiedGetByKey(ctx, "mnemosyne_get", keyVal, includeHistory, req.Params.Meta)
+		if err == nil && res != nil && !res.IsError && deprecatedBankAlias && len(res.Content) == 1 {
+			if tc, ok := res.Content[0].(*mcp.TextContent); ok {
+				if payload, ok := decodeSingleJSONObjectBytes([]byte(tc.Text)); ok {
+					payload["deprecated_alias"] = fmt.Sprintf("bank=%q was routed to the unified default bank; prefer mnemosyne_shared_get or store='surface'.", bankTrim)
+					res = jsonToolResult(payload, false)
+				}
+			}
+		}
+		return res, oc, true, err
 	}
 
 	if b.sharedStore == nil {
 		return structuredRejectionResult("mnemosyne_get", "error", "SHARED_STORE_UNAVAILABLE", "",
-			"shared surface store is not configured", false, nil), true
+			"shared surface store is not configured", false, nil), "tool_error", true, nil
 	}
 
 	if !b.unifySharedToDefault {
@@ -556,12 +584,12 @@ func (b *Bridge) interceptGetIfShared(ctx context.Context, rawArgs json.RawMessa
 	}
 	if err != nil {
 		return structuredRejectionResult("mnemosyne_get", "error", "SHARED_READ_FAILED", "",
-			"failed to read shared surface store", false, nil), true
+			"failed to read shared surface store", false, nil), "tool_error", true, nil
 	}
 	if deprecatedBankAlias {
 		payload["deprecated_alias"] = fmt.Sprintf("bank=%q was routed to the shared surface store; prefer mnemosyne_shared_get or store='surface'.", bankTrim)
 	}
-	return jsonToolResult(payload, false), true
+	return jsonToolResult(payload, false), "ok", true, nil
 }
 
 func (b *Bridge) ensureSharedDBDiscovered(ctx context.Context) {
@@ -616,17 +644,10 @@ func (b *Bridge) callUpstreamSharedForget(ctx context.Context, memoryID string) 
 }
 
 func (b *Bridge) callUnifiedSharedForward(ctx context.Context, req *mcp.CallToolRequest, targetTool, callerAgent string, outcome *string, responseBytes *int) (*mcp.CallToolResult, error) {
-	var args map[string]any
-	if len(bytes.TrimSpace(req.Params.Arguments)) > 0 {
-		dec := json.NewDecoder(bytes.NewReader(req.Params.Arguments))
-		dec.UseNumber()
-		if err := dec.Decode(&args); err != nil {
-			*outcome = "rejected_precheck"
-			return structuredRejectionResult(req.Params.Name, "error", "INVALID_JSON", "", "arguments must be a valid JSON object", false, nil), nil
-		}
-	}
-	if args == nil {
-		args = map[string]any{}
+	args, ok := decodeArgsObject(req.Params.Arguments)
+	if !ok {
+		*outcome = "rejected_precheck"
+		return structuredRejectionResult(req.Params.Name, "error", "INVALID_JSON", "", "arguments must be a valid JSON object", false, nil), nil
 	}
 	args["bank"] = "default"
 	rawArgs, _ := json.Marshal(args)
@@ -656,17 +677,10 @@ func (b *Bridge) callUnifiedSharedForward(ctx context.Context, req *mcp.CallTool
 }
 
 func (b *Bridge) callUnifiedSharedForget(ctx context.Context, req *mcp.CallToolRequest, callerAgent string, outcome *string, responseBytes *int) (*mcp.CallToolResult, error) {
-	var args map[string]any
-	if len(bytes.TrimSpace(req.Params.Arguments)) > 0 {
-		dec := json.NewDecoder(bytes.NewReader(req.Params.Arguments))
-		dec.UseNumber()
-		if err := dec.Decode(&args); err != nil {
-			*outcome = "rejected_precheck"
-			return structuredRejectionResult("mnemosyne_shared_forget", "error", "INVALID_JSON", "", "arguments must be a valid JSON object", false, nil), nil
-		}
-	}
-	if args == nil {
-		args = map[string]any{}
+	args, ok := decodeArgsObject(req.Params.Arguments)
+	if !ok {
+		*outcome = "rejected_precheck"
+		return structuredRejectionResult("mnemosyne_shared_forget", "error", "INVALID_JSON", "", "arguments must be a valid JSON object", false, nil), nil
 	}
 	memID, _, _ := parseStrictStringArg(args, "memory_id")
 	memID = strings.TrimSpace(memID)
@@ -684,16 +698,9 @@ func (b *Bridge) executeSharedRemember(ctx context.Context, req *mcp.CallToolReq
 	const toolName = "mnemosyne_shared_remember"
 	lim := b.limits()
 
-	var args map[string]any
-	if len(bytes.TrimSpace(req.Params.Arguments)) > 0 {
-		dec := json.NewDecoder(bytes.NewReader(req.Params.Arguments))
-		dec.UseNumber()
-		if err := dec.Decode(&args); err != nil {
-			return structuredRejectionResult(toolName, "error", "INVALID_JSON", "", "arguments must be a valid JSON object", true, nil), "rejected_precheck", nil
-		}
-	}
-	if args == nil {
-		args = map[string]any{}
+	args, ok := decodeArgsObject(req.Params.Arguments)
+	if !ok {
+		return structuredRejectionResult(toolName, "error", "INVALID_JSON", "", "arguments must be a valid JSON object", true, nil), "rejected_precheck", nil
 	}
 
 	// 1. Validate content
@@ -964,7 +971,16 @@ func (b *Bridge) executeSharedRemember(ctx context.Context, req *mcp.CallToolReq
 		return structuredRejectionResult(toolName, "error", "SHARED_STORE_ERROR", "",
 			"failed to read shared key state", true, nil), "tool_error", nil
 	}
-	if !b.unifySharedToDefault && slot != nil {
+	var verifyRes unifiedSlotVerification
+	if b.unifySharedToDefault && slot != nil {
+		verifyRes = b.verifyUnifiedDefaultSlot(ctx, toolName, key, slot, true, req.Params.Meta)
+		switch verifyRes.status {
+		case unifiedSlotRPCError:
+			return nil, "rpc_error", verifyRes.rpcErr
+		case unifiedSlotBackendError:
+			return verifyRes.errResult, verifyRes.errOutcome, nil
+		}
+	} else if !b.unifySharedToDefault && slot != nil {
 		if active, hasDB, dbErr := b.sharedStore.hasActiveMemoryID(ctx, slot.CurrentMemoryID); dbErr == nil && hasDB && !active {
 			b.sharedStore.retireByMemoryID(ctx, slot.CurrentMemoryID)
 			slot = nil
@@ -977,51 +993,40 @@ func (b *Bridge) executeSharedRemember(ctx context.Context, req *mcp.CallToolReq
 		currentVer = slot.Version
 		currentMemID = slot.CurrentMemoryID
 	}
+	verifiedLive := slot != nil && (!b.unifySharedToDefault || verifyRes.status == unifiedSlotVerified)
 
 	// Optimistic concurrency check: expected_version
 	if expectedVer != nil && *expectedVer != currentVer {
-		extra := map[string]any{
-			"key":               key,
-			"expected_version":  *expectedVer,
-			"current_version":   currentVer,
-			"current_memory_id": nil,
-		}
-		if slot != nil {
-			extra["current_memory_id"] = slot.CurrentMemoryID
-			extra["current_content"] = slot.Content
-			extra["current_body"] = slot.Body
-			extra["current_kind"] = slot.Kind
-			if slot.UpdatedBy != "" {
-				extra["current_updated_by"] = slot.UpdatedBy
-			}
-		}
+		extra := buildConflictSlotExtra(key, slot, verifiedLive, verifyRes.reason)
+		extra["expected_version"] = *expectedVer
+		extra["current_version"] = currentVer
 		msg := fmt.Sprintf("version conflict for shared key %q: expected_version=%d, but current_version=%d", key, *expectedVer, currentVer)
 		return structuredRejectionResult(toolName, "conflict", "VERSION_CONFLICT", "expected_version", msg, true, extra), "rejected_precheck", nil
 	}
 
 	// Optimistic concurrency check: expected_memory_id
 	if expectedMemID != "" && expectedMemID != currentMemID {
-		extra := map[string]any{
-			"key":                key,
-			"expected_memory_id": expectedMemID,
-			"current_version":    currentVer,
-			"current_memory_id":  nil,
-		}
-		if slot != nil {
-			extra["current_memory_id"] = slot.CurrentMemoryID
-			extra["current_content"] = slot.Content
-			extra["current_body"] = slot.Body
-			extra["current_kind"] = slot.Kind
-			if slot.UpdatedBy != "" {
-				extra["current_updated_by"] = slot.UpdatedBy
-			}
-		}
+		extra := buildConflictSlotExtra(key, slot, verifiedLive, verifyRes.reason)
+		extra["expected_memory_id"] = expectedMemID
+		extra["current_version"] = currentVer
 		msg := fmt.Sprintf("conflict for shared key %q: expected_memory_id=%q, but current_memory_id=%q (version=%d)", key, expectedMemID, currentMemID, currentVer)
 		return structuredRejectionResult(toolName, "conflict", "VERSION_CONFLICT", "expected_memory_id", msg, true, extra), "rejected_precheck", nil
 	}
 
+	// In unified mode, refuse unsafe replacement, revival, or false unchanged when the backing row is missing or diverged.
+	if b.unifySharedToDefault && slot != nil && (verifyRes.status == unifiedSlotMismatched || verifyRes.status == unifiedSlotMissing) {
+		extra := buildConflictSlotExtra(key, slot, false, verifyRes.reason)
+		extra["found"] = false
+		extra["current_version"] = currentVer
+		msg := fmt.Sprintf("conflict for shared key %q: existing default-bank record %q diverged (%s) from slot version %d", key, currentMemID, verifyRes.reason, currentVer)
+		if verifyRes.status == unifiedSlotMissing {
+			msg = fmt.Sprintf("conflict for shared key %q: existing default-bank record %q was not found upstream (%s) at slot version %d", key, currentMemID, verifyRes.reason, currentVer)
+		}
+		return structuredRejectionResult(toolName, "conflict", "STALE_SLOT_CONFLICT", "", msg, true, extra), "rejected_precheck", nil
+	}
+
 	// Idempotent no-op when active slot already holds identical effective content and kind.
-	if slot != nil && slot.Content == surfaceContent && slot.Kind == kind {
+	if verifiedLive && slot.Content == surfaceContent && slot.Kind == kind {
 		payload := map[string]any{
 			"key":                  key,
 			"version":              slot.Version,
@@ -1133,6 +1138,9 @@ func (b *Bridge) executeSharedRemember(ctx context.Context, req *mcp.CallToolReq
 	ownedNewID := true
 	if slot != nil && slot.CurrentMemoryID == newMemID {
 		ownedNewID = slot.OwnedMemoryID
+		if b.unifySharedToDefault && verifyRes.status == unifiedSlotVerified && (!verifyRes.hasSharedKey || verifyRes.metaSharedKey != key) {
+			ownedNewID = false
+		}
 	} else {
 		if !b.unifySharedToDefault && !candidateOwnershipSafe {
 			ownedNewID = false
@@ -1167,8 +1175,14 @@ func (b *Bridge) executeSharedRemember(ctx context.Context, req *mcp.CallToolReq
 
 	// Retire superseded working_memory row only after the replacement key revision is durably indexed.
 	if slot != nil && slot.CurrentMemoryID != "" && slot.CurrentMemoryID != newMemID {
-		if otherUsed, err := b.sharedStore.otherKeyUsesMemoryID(ctx, key, slot.CurrentMemoryID); slot.OwnedMemoryID && err == nil && !otherUsed {
-			b.callUpstreamSharedForget(ctx, slot.CurrentMemoryID)
+		canRetire := slot.OwnedMemoryID
+		if b.unifySharedToDefault {
+			canRetire = canRetire && verifyRes.status == unifiedSlotVerified && verifyRes.hasSharedKey && verifyRes.metaSharedKey == key
+		}
+		if canRetire {
+			if otherUsed, err := b.sharedStore.otherKeyUsesMemoryID(ctx, key, slot.CurrentMemoryID); err == nil && !otherUsed {
+				b.callUpstreamSharedForget(ctx, slot.CurrentMemoryID)
+			}
 		}
 	}
 
@@ -1271,32 +1285,40 @@ func strictJSONBool(m map[string]any, key string) (val, present, ok bool) {
 	return b, true, isBool
 }
 
+func decodeVerifiedToolPayload(res *mcp.CallToolResult) (map[string]any, bool) {
+	if res == nil || len(res.Content) != 1 {
+		return nil, false
+	}
+	tc, ok := res.Content[0].(*mcp.TextContent)
+	if !ok {
+		return nil, false
+	}
+	payload, ok := decodeSingleJSONObjectBytes([]byte(tc.Text))
+	if !ok {
+		return nil, false
+	}
+	if res.StructuredContent != nil {
+		rawStruct, isRaw := res.StructuredContent.(json.RawMessage)
+		if !isRaw {
+			return nil, false
+		}
+		structPayload, structOK := decodeSingleJSONObjectBytes(rawStruct)
+		if !structOK || !structuredContentConsistent(payload, structPayload) {
+			return nil, false
+		}
+	}
+	return payload, true
+}
+
 func validateSharedWriteResult(res *mcp.CallToolResult, unifyToDefault bool) sharedWriteValidation {
 	unknown := sharedWriteValidation{
 		verdict:      sharedWriteVerdictUnknown,
 		errorCode:    "BACKEND_OUTCOME_UNKNOWN",
 		errorMessage: "backend returned an ambiguous or malformed response; write outcome is unknown",
 	}
-	if res == nil || len(res.Content) != 1 {
-		return unknown
-	}
-	tc, ok := res.Content[0].(*mcp.TextContent)
+	payload, ok := decodeVerifiedToolPayload(res)
 	if !ok {
 		return unknown
-	}
-	payload, ok := decodeSingleJSONObjectBytes([]byte(tc.Text))
-	if !ok {
-		return unknown
-	}
-	if res.StructuredContent != nil {
-		rawStruct, isRaw := res.StructuredContent.(json.RawMessage)
-		if !isRaw {
-			return unknown
-		}
-		structPayload, structOK := decodeSingleJSONObjectBytes(rawStruct)
-		if !structOK || !structuredContentConsistent(payload, structPayload) {
-			return unknown
-		}
 	}
 
 	statusStr, _, statusOK := strictJSONString(payload, "status")
@@ -1426,5 +1448,344 @@ func isMutationTool(toolName string) bool {
 		return true
 	default:
 		return false
+	}
+}
+
+type unifiedSlotVerifyStatus int
+
+const (
+	unifiedSlotVerified unifiedSlotVerifyStatus = iota
+	unifiedSlotMissing
+	unifiedSlotMismatched
+	unifiedSlotBackendError
+	unifiedSlotRPCError
+)
+
+type unifiedSlotVerification struct {
+	status        unifiedSlotVerifyStatus
+	reason        string
+	memory        map[string]any
+	metaMap       map[string]any
+	metaSharedKey string
+	hasSharedKey  bool
+	errResult     *mcp.CallToolResult
+	errOutcome    string
+	rpcErr        error
+}
+
+func parseBackendMetadataMap(raw any) map[string]any {
+	switch v := raw.(type) {
+	case map[string]any:
+		return v
+	case string:
+		if strings.TrimSpace(v) == "" {
+			return nil
+		}
+		if parsed, ok := decodeSingleJSONObjectBytes([]byte(v)); ok {
+			return parsed
+		}
+		return nil
+	default:
+		return nil
+	}
+}
+
+func buildConflictSlotExtra(key string, slot *sharedKeySlot, verifiedLive bool, reason string) map[string]any {
+	extra := map[string]any{
+		"key":               key,
+		"current_memory_id": nil,
+	}
+	if slot != nil {
+		extra["current_memory_id"] = slot.CurrentMemoryID
+		if verifiedLive {
+			extra["current_content"] = slot.Content
+			extra["current_body"] = slot.Body
+			extra["current_kind"] = slot.Kind
+			if slot.UpdatedBy != "" {
+				extra["current_updated_by"] = slot.UpdatedBy
+			}
+		} else if reason != "" {
+			extra["reason"] = reason
+		}
+	}
+	return extra
+}
+
+func parseBackendGetResult(res *mcp.CallToolResult, slot *sharedKeySlot) (unifiedSlotVerifyStatus, string, map[string]any, map[string]any, string, bool) {
+	if res == nil || res.IsError {
+		return unifiedSlotBackendError, "", nil, nil, "", false
+	}
+	payload, ok := decodeVerifiedToolPayload(res)
+	if !ok {
+		return unifiedSlotBackendError, "", nil, nil, "", false
+	}
+
+	statusStr, hasStatus, statusOK := strictJSONString(payload, "status")
+	errStr, hasErr, errOK := strictJSONString(payload, "error")
+	errCodeStr, _, errCodeOK := strictJSONString(payload, "error_code")
+	okBool, hasOK, okFieldOK := strictJSONBool(payload, "ok")
+	foundBool, hasFound, foundFieldOK := strictJSONBool(payload, "found")
+	if !statusOK || !errOK || !errCodeOK || !okFieldOK || !foundFieldOK {
+		return unifiedSlotBackendError, "", nil, nil, "", false
+	}
+	if (hasErr && errStr != "") || strings.TrimSpace(errCodeStr) != "" || (hasOK && !okBool) {
+		return unifiedSlotBackendError, "", nil, nil, "", false
+	}
+
+	switch statusStr {
+	case "not_found":
+		if hasFound && foundBool {
+			return unifiedSlotBackendError, "", nil, nil, "", false
+		}
+		if memVal, hasMem := payload["memory"]; hasMem && memVal != nil {
+			return unifiedSlotBackendError, "", nil, nil, "", false
+		}
+		if respID, hasRespID, respIDOK := strictJSONString(payload, "memory_id"); !respIDOK || !hasRespID || respID != slot.CurrentMemoryID {
+			return unifiedSlotBackendError, "", nil, nil, "", false
+		}
+		return unifiedSlotMissing, "upstream_not_found", nil, nil, "", false
+
+	case "ok":
+		if !hasStatus || (hasFound && !foundBool) {
+			return unifiedSlotBackendError, "", nil, nil, "", false
+		}
+		memObj, ok := payload["memory"].(map[string]any)
+		if !ok || memObj == nil {
+			return unifiedSlotBackendError, "", nil, nil, "", false
+		}
+		gotID, hasID, idOK := strictJSONString(memObj, "id")
+		if !hasID || !idOK || strings.TrimSpace(gotID) == "" {
+			return unifiedSlotBackendError, "", nil, nil, "", false
+		}
+		gotContent, hasContent, contentOK := strictJSONString(memObj, "content")
+		if !hasContent || !contentOK {
+			return unifiedSlotBackendError, "", nil, nil, "", false
+		}
+		if gotID != slot.CurrentMemoryID {
+			return unifiedSlotMismatched, "id_mismatch", nil, nil, "", false
+		}
+		if gotContent != slot.Content {
+			return unifiedSlotMismatched, "content_mismatch", nil, nil, "", false
+		}
+		metaMap := parseBackendMetadataMap(memObj["metadata"])
+		var metaSharedKey string
+		var hasSharedKey bool
+		if metaMap != nil {
+			if sk, hasSK, skOK := strictJSONString(metaMap, "shared_key"); hasSK && skOK && sk != "" {
+				metaSharedKey = sk
+				hasSharedKey = true
+			}
+		}
+		return unifiedSlotVerified, "", memObj, metaMap, metaSharedKey, hasSharedKey
+
+	default:
+		return unifiedSlotBackendError, "", nil, nil, "", false
+	}
+}
+
+// verifyUnifiedDefaultSlot performs a point lookup against mnemosyne_get(bank="default")
+// to confirm the live backing row for an active unified shared key slot.
+func (b *Bridge) verifyUnifiedDefaultSlot(ctx context.Context, toolName, key string, slot *sharedKeySlot, isWrite bool, meta mcp.Meta) unifiedSlotVerification {
+	getArgs, _ := json.Marshal(map[string]any{"memory_id": slot.CurrentMemoryID, "bank": "default"})
+	rawResp, callErr := b.backend.call(ctx, "tools/call", "mnemosyne_get", &mcp.CallToolParams{
+		Name:      "mnemosyne_get",
+		Arguments: json.RawMessage(getArgs),
+		Meta:      legacyMeta(meta),
+	})
+	if callErr != nil {
+		oc := "rpc_error"
+		res, hErr := b.handleBackendCallError(ctx, callErr, &oc)
+		if hErr != nil {
+			return unifiedSlotVerification{status: unifiedSlotRPCError, errOutcome: oc, rpcErr: hErr}
+		}
+		return unifiedSlotVerification{status: unifiedSlotBackendError, errOutcome: oc, errResult: res}
+	}
+	res, decErr := b.decodeToolResult("mnemosyne_get", rawResp)
+	if decErr != nil {
+		return unifiedSlotVerification{status: unifiedSlotRPCError, errOutcome: "rpc_error", rpcErr: decErr}
+	}
+
+	st, reason, memObj, metaMap, metaSharedKey, hasSharedKey := parseBackendGetResult(res, slot)
+	if st == unifiedSlotBackendError {
+		return unifiedSlotVerification{
+			status:     unifiedSlotBackendError,
+			errOutcome: "tool_error",
+			errResult: structuredRejectionResult(toolName, "error", "BACKEND_OUTCOME_UNKNOWN", "",
+				"backend returned an unexpected or invalid get response", isWrite, nil),
+		}
+	}
+	return unifiedSlotVerification{
+		status:        st,
+		reason:        reason,
+		memory:        memObj,
+		metaMap:       metaMap,
+		metaSharedKey: metaSharedKey,
+		hasSharedKey:  hasSharedKey,
+	}
+}
+
+func formatVerifiedUnifiedMemoryMap(slot *sharedKeySlot, v unifiedSlotVerification) map[string]any {
+	mem := map[string]any{}
+	for k, val := range v.memory {
+		mem[k] = val
+	}
+	gotContent, _ := mem["content"].(string)
+	derivedKind, body := splitSurfacePrefix(gotContent)
+	if v.metaMap != nil {
+		if k, ok := v.metaMap["surface_kind"].(string); ok && strings.TrimSpace(k) != "" {
+			derivedKind = strings.TrimSpace(k)
+		}
+		mem["metadata_parsed"] = v.metaMap
+		if _, isStr := mem["metadata"].(string); !isStr {
+			if encoded, err := json.Marshal(v.metaMap); err == nil {
+				mem["metadata"] = string(encoded)
+			}
+		}
+	} else if s, isStr := mem["metadata"].(string); !isStr || strings.TrimSpace(s) == "" {
+		mem["metadata"] = "{}"
+	}
+	veracity, _ := mem["veracity"].(string)
+	if (veracity == "" || veracity == "unknown") && v.metaMap != nil {
+		if sv, ok := v.metaMap["surface_veracity"].(string); ok && sv != "" {
+			veracity = sv
+		}
+	}
+	if veracity == "" {
+		if slot.Veracity != "" {
+			veracity = slot.Veracity
+		} else {
+			veracity = "unknown"
+		}
+	}
+	mem["veracity"] = veracity
+	if mem["importance"] == nil {
+		mem["importance"] = slot.Importance
+	}
+	if s, _ := mem["source"].(string); s == "" {
+		mem["source"] = "surface_manual"
+	}
+	if s, _ := mem["created_at"].(string); s == "" && slot.CreatedAt != "" {
+		mem["created_at"] = slot.CreatedAt
+	}
+	if s, _ := mem["timestamp"].(string); s == "" && slot.UpdatedAt != "" {
+		mem["timestamp"] = slot.UpdatedAt
+	}
+	if s, _ := mem["scope"].(string); s == "" {
+		mem["scope"] = "global"
+	}
+	if s, _ := mem["memory_store"].(string); s == "" {
+		mem["memory_store"] = "working"
+	}
+	mem["id"] = slot.CurrentMemoryID
+	mem["key"] = slot.Key
+	mem["version"] = slot.Version
+	mem["body"] = body
+	mem["kind"] = derivedKind
+	mem["store"] = "default"
+	mem["bank"] = "default"
+	mem["unified_to_default"] = true
+	mem["active"] = true
+	mem["content_length"] = utf8.RuneCountInString(gotContent)
+	mem["truncated"] = false
+	if slot.WrittenBy != "" {
+		mem["written_by"] = slot.WrittenBy
+	} else if v.metaMap != nil {
+		if wb, ok := v.metaMap["written_by"].(string); ok && wb != "" {
+			mem["written_by"] = wb
+		}
+	}
+	if slot.UpdatedBy != "" {
+		mem["updated_by"] = slot.UpdatedBy
+	} else if v.metaMap != nil {
+		if ub, ok := v.metaMap["updated_by"].(string); ok && ub != "" {
+			mem["updated_by"] = ub
+		}
+	}
+	return mem
+}
+
+// callUnifiedGetByKey handles key lookups for both mnemosyne_shared_get and intercepted mnemosyne_get
+// in --unify-shared-to-default mode without mutating the key index on read.
+func (b *Bridge) callUnifiedGetByKey(ctx context.Context, toolName, key string, includeHistory bool, meta mcp.Meta) (*mcp.CallToolResult, string, error) {
+	if b.sharedStore == nil {
+		return structuredRejectionResult(toolName, "error", "SHARED_STORE_UNAVAILABLE", "",
+			"shared surface store is not configured", false, nil), "tool_error", nil
+	}
+	slot, err := b.sharedStore.getSlotByKey(ctx, key)
+	if err != nil {
+		return structuredRejectionResult(toolName, "error", "SHARED_READ_FAILED", "",
+			"failed to read shared key state", false, nil), "tool_error", nil
+	}
+	if slot == nil {
+		resp := map[string]any{
+			"status":             "not_found",
+			"ok":                 true,
+			"found":              false,
+			"reason":             "key_not_registered",
+			"store":              "default",
+			"bank":               "default",
+			"unified_to_default": true,
+			"key":                key,
+		}
+		if includeHistory {
+			if hist, hErr := b.sharedStore.loadKeyHistory(ctx, key); hErr == nil && len(hist) > 0 {
+				resp["history"] = hist
+			}
+		}
+		return jsonToolResult(resp, false), "ok", nil
+	}
+
+	v := b.verifyUnifiedDefaultSlot(ctx, toolName, key, slot, false, meta)
+	switch v.status {
+	case unifiedSlotRPCError:
+		return nil, "rpc_error", v.rpcErr
+	case unifiedSlotBackendError:
+		return v.errResult, v.errOutcome, nil
+	case unifiedSlotMissing:
+		resp := map[string]any{
+			"status":             "not_found",
+			"ok":                 true,
+			"found":              false,
+			"reason":             v.reason,
+			"store":              "default",
+			"bank":               "default",
+			"unified_to_default": true,
+			"key":                slot.Key,
+			"current_version":    slot.Version,
+			"current_memory_id":  slot.CurrentMemoryID,
+		}
+		return jsonToolResult(resp, false), "ok", nil
+	case unifiedSlotMismatched:
+		msg := fmt.Sprintf("conflict for shared key %q: default-bank record %q diverged (%s) from slot version %d", slot.Key, slot.CurrentMemoryID, v.reason, slot.Version)
+		extra := map[string]any{
+			"found":              false,
+			"reason":             v.reason,
+			"store":              "default",
+			"bank":               "default",
+			"unified_to_default": true,
+			"key":                slot.Key,
+			"current_version":    slot.Version,
+			"current_memory_id":  slot.CurrentMemoryID,
+		}
+		return structuredRejectionResult(toolName, "conflict", "STALE_SLOT_CONFLICT", "", msg, false, extra), "tool_error", nil
+	default:
+		resp := map[string]any{
+			"status":             "ok",
+			"ok":                 true,
+			"found":              true,
+			"store":              "default",
+			"bank":               "default",
+			"unified_to_default": true,
+			"key":                slot.Key,
+			"version":            slot.Version,
+			"memory_id":          slot.CurrentMemoryID,
+			"memory":             formatVerifiedUnifiedMemoryMap(slot, v),
+		}
+		if includeHistory {
+			if hist, hErr := b.sharedStore.loadKeyHistory(ctx, key); hErr == nil {
+				resp["history"] = hist
+			}
+		}
+		return jsonToolResult(resp, false), "ok", nil
 	}
 }

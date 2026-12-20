@@ -18,18 +18,20 @@ import (
 )
 
 type sqliteSharedFixture struct {
-	mu             sync.Mutex
-	server         *httptest.Server
-	sharedDBPath   string
-	keysDBPath     string
-	db             *sql.DB
-	privateByBank  map[string]map[string]map[string]any
-	getCalls       int
-	writeCalls     int
-	forgetCalls    []string
-	nextDefaultSeq int
-	customEnvelope map[string]any
-	customOneShot  bool
+	mu               sync.Mutex
+	server           *httptest.Server
+	sharedDBPath     string
+	keysDBPath       string
+	db               *sql.DB
+	privateByBank    map[string]map[string]map[string]any
+	getCalls         int
+	writeCalls       int
+	forgetCalls      []string
+	nextDefaultSeq   int
+	customEnvelope   map[string]any
+	customOneShot    bool
+	customGetEnv     map[string]any
+	customGetOneShot bool
 }
 
 func newSQLiteSharedFixture(t *testing.T) *sqliteSharedFixture {
@@ -130,9 +132,26 @@ func (sf *sqliteSharedFixture) setCustomRPCError(code int, message string, oneSh
 	sf.customOneShot = oneShot
 }
 
+func (sf *sqliteSharedFixture) setCustomGetResult(res map[string]any, oneShot bool) {
+	sf.mu.Lock()
+	defer sf.mu.Unlock()
+	sf.customGetEnv = map[string]any{"result": res}
+	sf.customGetOneShot = oneShot
+}
+
+func (sf *sqliteSharedFixture) setCustomGetRPCError(code int, message string, oneShot bool) {
+	sf.mu.Lock()
+	defer sf.mu.Unlock()
+	sf.customGetEnv = map[string]any{
+		"error": map[string]any{"code": code, "message": message},
+	}
+	sf.customGetOneShot = oneShot
+}
+
 func (sf *sqliteSharedFixture) resetCounters() {
 	sf.mu.Lock()
 	defer sf.mu.Unlock()
+	sf.getCalls = 0
 	sf.writeCalls = 0
 	sf.forgetCalls = nil
 }
@@ -399,13 +418,23 @@ func (sf *sqliteSharedFixture) serve(w http.ResponseWriter, r *http.Request) {
 			if bank == "" {
 				bank = "default"
 			}
+			metaBytes, _ := json.Marshal(args["metadata"])
+			if args["metadata"] == nil {
+				metaBytes = []byte("{}")
+			}
 			sf.mu.Lock()
 			sf.nextDefaultSeq++
 			id := fmt.Sprintf("priv_mem_%03d", sf.nextDefaultSeq)
 			if sf.privateByBank[bank] == nil {
 				sf.privateByBank[bank] = map[string]map[string]any{}
 			}
-			sf.privateByBank[bank][id] = map[string]any{"id": id, "content": c, "scope": "global", "memory_store": "working"}
+			sf.privateByBank[bank][id] = map[string]any{
+				"id":           id,
+				"content":      c,
+				"metadata":     string(metaBytes),
+				"scope":        "global",
+				"memory_store": "working",
+			}
 			sf.mu.Unlock()
 			payload = map[string]any{"status": "stored", "memory_id": id, "content_preview": c, "bank": bank}
 		case "mnemosyne_forget":
@@ -427,6 +456,11 @@ func (sf *sqliteSharedFixture) serve(w http.ResponseWriter, r *http.Request) {
 		case "mnemosyne_get":
 			sf.mu.Lock()
 			sf.getCalls++
+			getEnv := sf.customGetEnv
+			if sf.customGetOneShot {
+				sf.customGetEnv = nil
+				sf.customGetOneShot = false
+			}
 			id, _ := args["memory_id"].(string)
 			bank, _ := args["bank"].(string)
 			if bank == "" {
@@ -434,6 +468,14 @@ func (sf *sqliteSharedFixture) serve(w http.ResponseWriter, r *http.Request) {
 			}
 			mem, ok := sf.privateByBank[bank][id]
 			sf.mu.Unlock()
+			if getEnv != nil {
+				out := map[string]any{"jsonrpc": "2.0", "id": msg.ID}
+				for k, v := range getEnv {
+					out[k] = v
+				}
+				_ = json.NewEncoder(w).Encode(out)
+				return
+			}
 			if !ok {
 				payload = map[string]any{"status": "not_found", "memory_id": id}
 			} else {

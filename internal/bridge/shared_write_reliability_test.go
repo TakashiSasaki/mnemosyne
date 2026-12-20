@@ -5,6 +5,7 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"fmt"
 	"log/slog"
 	"net/http/httptest"
 	"os"
@@ -429,6 +430,482 @@ func TestSharedRememberOwnershipAndPreForgetFailSafe(t *testing.T) {
 		}
 		if _, forgets := fixtureCounts(sf); len(forgets) != 0 {
 			t.Fatalf("query error permitted forget: %v", forgets)
+		}
+	})
+}
+
+func fixtureGetCount(sf *sqliteSharedFixture) int {
+	sf.mu.Lock()
+	defer sf.mu.Unlock()
+	return sf.getCalls
+}
+
+func TestUnifiedKeyedVerificationAndDanglingSlotSafety(t *testing.T) {
+	t.Run("happy_path_object_metadata_and_owned_retire", func(t *testing.T) {
+		sf := newSQLiteSharedFixture(t)
+		_, s, _ := startReliabilityBridge(t, sf, true)
+
+		const key = "policy:unify:happy"
+		body1 := "Happy path body v1"
+		r1, err1 := callSharedRemember(t, s.URL, map[string]any{
+			"key":        key,
+			"content":    body1,
+			"kind":       "meta",
+			"veracity":   "stated",
+			"importance": 0.9,
+		})
+		if err1 || r1["stored"] != true || r1["revision_status"] != "created" {
+			t.Fatalf("create v1 failed: isErr=%v out=%#v", err1, r1)
+		}
+		id1 := r1["memory_id"].(string)
+
+		// Verify string-typed metadata from backend preserves user-visible unified get fields.
+		sf.resetCounters()
+		strGet, strGetErr := callToolWithStatus(t, s.URL, "mnemosyne_shared_get", map[string]any{"key": key}, "codex")
+		if strGetErr || strGet["found"] != true || strGet["status"] != "ok" || strGet["ok"] != true ||
+			strGet["store"] != "default" || strGet["bank"] != "default" || strGet["unified_to_default"] != true ||
+			strGet["key"] != key || strGet["version"] != float64(1) || strGet["memory_id"] != id1 {
+			t.Fatalf("string-metadata get unexpected: isErr=%v out=%#v", strGetErr, strGet)
+		}
+		strMem, _ := strGet["memory"].(map[string]any)
+		if _, isStr := strMem["metadata"].(string); !isStr || strMem["metadata_parsed"] == nil ||
+			strMem["written_by"] != "codex" || strMem["veracity"] != "stated" || strMem["version"] != float64(1) ||
+			strMem["body"] != body1 || strMem["kind"] != "meta" {
+			t.Fatalf("string-metadata memory shape unexpected: %#v", strMem)
+		}
+
+		// Also verify object-typed memory.metadata (not just JSON string) normalizes metadata to JSON string + metadata_parsed.
+		sf.mu.Lock()
+		sf.privateByBank["default"][id1]["metadata"] = map[string]any{"shared_key": key, "shared_version": 1, "surface_veracity": "stated"}
+		sf.mu.Unlock()
+
+		for _, tc := range []struct {
+			tool string
+			args map[string]any
+		}{
+			{"mnemosyne_shared_get", map[string]any{"key": key}},
+			{"mnemosyne_get", map[string]any{"key": key}},
+			{"mnemosyne_get", map[string]any{"key": key, "store": "surface"}},
+		} {
+			sf.resetCounters()
+			out, isErr := callToolWithStatus(t, s.URL, tc.tool, tc.args, "codex")
+			if isErr || out["found"] != true || out["status"] != "ok" || out["memory_id"] != id1 ||
+				out["store"] != "default" || out["bank"] != "default" || out["unified_to_default"] != true {
+				t.Fatalf("%s(%v) failed: isErr=%v out=%#v", tc.tool, tc.args, isErr, out)
+			}
+			mem, _ := out["memory"].(map[string]any)
+			metaStr, isStr := mem["metadata"].(string)
+			metaParsed, isMap := mem["metadata_parsed"].(map[string]any)
+			if !isStr || !isMap || !strings.Contains(metaStr, key) || metaParsed["shared_key"] != key ||
+				mem["written_by"] != "codex" || mem["veracity"] != "stated" || mem["version"] != float64(1) {
+				t.Fatalf("%s(%v) unified memory shape mismatch: %#v", tc.tool, tc.args, mem)
+			}
+			if fixtureGetCount(sf) != 1 {
+				t.Fatalf("%s(%v): expected 1 backend get, got %d", tc.tool, tc.args, fixtureGetCount(sf))
+			}
+		}
+
+		// Resend identical content -> verified unchanged with 0 writes, 0 forgets, 1 get.
+		sf.resetCounters()
+		sameOut, sameErr := callSharedRemember(t, s.URL, map[string]any{"key": key, "content": body1, "kind": "meta"})
+		if sameErr || sameOut["revision_status"] != "unchanged" || sameOut["memory_id"] != id1 {
+			t.Fatalf("expected verified unchanged, got isErr=%v out=%#v", sameErr, sameOut)
+		}
+		if w, f := fixtureCounts(sf); w != 0 || len(f) != 0 || fixtureGetCount(sf) != 1 {
+			t.Fatalf("unexpected backend calls on unchanged: writes=%d forgets=%v gets=%d", w, f, fixtureGetCount(sf))
+		}
+
+		// Update to v2 with expected_version=1 by another agent -> retires owned v1 and preserves written_by/updated_by.
+		sf.resetCounters()
+		r2, err2 := callToolWithStatus(t, s.URL, "mnemosyne_shared_remember", map[string]any{
+			"key":              key,
+			"content":          "Happy path body v2",
+			"expected_version": 1,
+		}, "hermes")
+		if err2 || r2["revision_status"] != "updated" || r2["version"] != float64(2) {
+			t.Fatalf("update v2 failed: isErr=%v out=%#v", err2, r2)
+		}
+		if w, f := fixtureCounts(sf); w != 1 || len(f) != 1 || f[0] != id1 || fixtureGetCount(sf) != 1 {
+			t.Fatalf("expected writes=1 forgets=[%s] gets=1, got writes=%d forgets=%v gets=%d", id1, w, f, fixtureGetCount(sf))
+		}
+		v2Get, v2Err := callToolWithStatus(t, s.URL, "mnemosyne_shared_get", map[string]any{"key": key, "include_history": true}, "codex")
+		if v2Err || v2Get["version"] != float64(2) || len(v2Get["history"].([]any)) != 2 {
+			t.Fatalf("v2 unified get unexpected: isErr=%v out=%#v", v2Err, v2Get)
+		}
+		v2Mem, _ := v2Get["memory"].(map[string]any)
+		if v2Mem["written_by"] != "codex" || v2Mem["updated_by"] != "hermes" || v2Mem["version"] != float64(2) {
+			t.Fatalf("v2 attribution/version unexpected: %#v", v2Mem)
+		}
+	})
+
+	t.Run("missing_row_read_and_write_protect_slot_without_revival", func(t *testing.T) {
+		sf := newSQLiteSharedFixture(t)
+		b, s, _ := startReliabilityBridge(t, sf, true)
+		ctx := context.Background()
+
+		const key = "policy:unify:oob-forget"
+		secretBody := "SECRET_BODY_MISSING_ROW_ALPHA"
+		r1, err1 := callSharedRemember(t, s.URL, map[string]any{"key": key, "content": secretBody, "kind": "meta"})
+		if err1 || r1["stored"] != true {
+			t.Fatalf("seed v1 failed: %#v", r1)
+		}
+		id1 := r1["memory_id"].(string)
+
+		// Out-of-band delete directly in backend default bank.
+		sf.mu.Lock()
+		delete(sf.privateByBank["default"], id1)
+		sf.mu.Unlock()
+
+		// Both shared_get and intercepted mnemosyne_get must return found=false + reason, no cached content/history, and reserve the slot.
+		for _, tc := range []struct {
+			tool string
+			args map[string]any
+		}{
+			{"mnemosyne_shared_get", map[string]any{"key": key, "include_history": true}},
+			{"mnemosyne_get", map[string]any{"key": key, "include_history": true}},
+		} {
+			sf.resetCounters()
+			out, isErr := callToolWithStatus(t, s.URL, tc.tool, tc.args, "codex")
+			if isErr || out["found"] != false || out["status"] != "not_found" || out["reason"] != "upstream_not_found" ||
+				out["current_version"] != float64(1) || out["current_memory_id"] != id1 {
+				t.Fatalf("%s missing-row read unexpected: isErr=%v out=%#v", tc.tool, isErr, out)
+			}
+			if _, hasMem := out["memory"]; hasMem {
+				t.Fatalf("%s leaked memory field on missing row: %#v", tc.tool, out)
+			}
+			if _, hasHist := out["history"]; hasHist {
+				t.Fatalf("%s leaked history field on missing row: %#v", tc.tool, out)
+			}
+			if strings.Contains(mustJSON(out), secretBody) {
+				t.Fatalf("%s leaked cached body on missing row", tc.tool)
+			}
+			if w, f := fixtureCounts(sf); w != 0 || len(f) != 0 || fixtureGetCount(sf) != 1 {
+				t.Fatalf("%s unexpected backend activity: w=%d f=%v g=%d", tc.tool, w, f, fixtureGetCount(sf))
+			}
+		}
+
+		// Stale conflict on missing row: expected_version=0 and wrong expected_memory_id must preserve VERSION_CONFLICT precedence AND redact cached content.
+		for _, badArgs := range []map[string]any{
+			{"key": key, "content": "Create attempt", "expected_version": 0},
+			{"key": key, "content": "Wrong id attempt", "expected_memory_id": "wrong_id_999"},
+		} {
+			sf.resetCounters()
+			cOut, cErr := callSharedRemember(t, s.URL, badArgs)
+			if !cErr || cOut["stored"] != false || cOut["status"] != "conflict" || cOut["error_code"] != "VERSION_CONFLICT" ||
+				cOut["current_version"] != float64(1) || cOut["current_memory_id"] != id1 || cOut["reason"] != "upstream_not_found" {
+				t.Fatalf("expected redacted VERSION_CONFLICT for %v, got isErr=%v out=%#v", badArgs, cErr, cOut)
+			}
+			for _, redactedKey := range []string{"current_content", "current_body", "current_kind", "current_updated_by", "history", "memory"} {
+				if _, exists := cOut[redactedKey]; exists {
+					t.Fatalf("conflict leaked %s on missing row: %#v", redactedKey, cOut)
+				}
+			}
+			if strings.Contains(mustJSON(cOut), secretBody) {
+				t.Fatalf("conflict leaked cached secretBody on missing row")
+			}
+			if w, f := fixtureCounts(sf); w != 0 || len(f) != 0 || fixtureGetCount(sf) != 1 {
+				t.Fatalf("conflict caused unexpected writes/retries: w=%d f=%v g=%d", w, f, fixtureGetCount(sf))
+			}
+		}
+
+		// Keyed writes against missing backing row (no CAS, matching expected_version, matching expected_memory_id, same or new content)
+		// must protect the slot with STALE_SLOT_CONFLICT (reason=upstream_not_found, found=false), zero backend writes/forgets, and no revival.
+		for _, writeArgs := range []map[string]any{
+			{"key": key, "content": secretBody, "kind": "meta"},
+			{"key": key, "content": secretBody, "kind": "meta", "expected_version": 1},
+			{"key": key, "content": secretBody, "kind": "meta", "expected_memory_id": id1},
+			{"key": key, "content": "New replacement body without CAS"},
+			{"key": key, "content": "New replacement body with CAS", "expected_version": 1, "expected_memory_id": id1},
+		} {
+			sf.resetCounters()
+			sOut, sErr := callSharedRemember(t, s.URL, writeArgs)
+			if !sErr || sOut["ok"] != false || sOut["stored"] != false || sOut["found"] != false ||
+				sOut["status"] != "conflict" || sOut["error_code"] != "STALE_SLOT_CONFLICT" ||
+				sOut["reason"] != "upstream_not_found" || sOut["current_version"] != float64(1) || sOut["current_memory_id"] != id1 {
+				t.Fatalf("expected STALE_SLOT_CONFLICT for %v, got isErr=%v out=%#v", writeArgs, sErr, sOut)
+			}
+			for _, redactedKey := range []string{"current_content", "current_body", "current_kind", "current_updated_by", "history", "memory"} {
+				if _, exists := sOut[redactedKey]; exists {
+					t.Fatalf("STALE_SLOT_CONFLICT leaked %s on missing row: %#v", redactedKey, sOut)
+				}
+			}
+			if strings.Contains(mustJSON(sOut), secretBody) {
+				t.Fatalf("STALE_SLOT_CONFLICT leaked cached secretBody on missing row")
+			}
+			if w, f := fixtureCounts(sf); w != 0 || len(f) != 0 || fixtureGetCount(sf) != 1 {
+				t.Fatalf("missing-row write (%v) mutated backend: w=%d f=%v g=%d", writeArgs, w, f, fixtureGetCount(sf))
+			}
+		}
+
+		// Slot and history remain completely reserved and intact (no revival, no deletion).
+		slotAfter, sErr := b.sharedStore.getSlotByKey(ctx, key)
+		histAfter, hErr := b.sharedStore.loadKeyHistory(ctx, key)
+		if sErr != nil || hErr != nil || slotAfter == nil || slotAfter.Version != 1 || slotAfter.CurrentMemoryID != id1 ||
+			len(histAfter) != 1 || histAfter[0]["active"] != true || histAfter[0]["memory_id"] != id1 {
+			t.Fatalf("slot/history mutated on missing-row writes: slot=%#v hist=%#v err=%v/%v", slotAfter, histAfter, sErr, hErr)
+		}
+	})
+
+	t.Run("default_row_updated_externally_and_id_mismatch_conflict", func(t *testing.T) {
+		sf := newSQLiteSharedFixture(t)
+		b, s, _ := startReliabilityBridge(t, sf, true)
+		ctx := context.Background()
+
+		const key = "policy:unify:external-edit"
+		origBody := "SECRET_ORIGINAL_CACHED_BODY"
+		extContent := "SECRET_EXTERNALLY_EDITED_CONTENT"
+		r1, err1 := callSharedRemember(t, s.URL, map[string]any{"key": key, "content": origBody, "kind": "meta"})
+		if err1 || r1["stored"] != true {
+			t.Fatalf("seed failed: %#v", r1)
+		}
+		id1 := r1["memory_id"].(string)
+
+		// External out-of-band edit to default-bank row content.
+		sf.mu.Lock()
+		sf.privateByBank["default"][id1]["content"] = extContent
+		sf.mu.Unlock()
+
+		// Reads fail as STALE_SLOT_CONFLICT with no cached/external text and no index mutation.
+		for _, tool := range []string{"mnemosyne_shared_get", "mnemosyne_get"} {
+			sf.resetCounters()
+			out, isErr := callToolWithStatus(t, s.URL, tool, map[string]any{"key": key, "include_history": true}, "codex")
+			if !isErr || out["found"] != false || out["status"] != "conflict" || out["error_code"] != "STALE_SLOT_CONFLICT" ||
+				out["reason"] != "content_mismatch" || out["current_version"] != float64(1) || out["current_memory_id"] != id1 {
+				t.Fatalf("%s mismatch read unexpected: isErr=%v out=%#v", tool, isErr, out)
+			}
+			raw := mustJSON(out)
+			if strings.Contains(raw, origBody) || strings.Contains(raw, extContent) {
+				t.Fatalf("%s leaked content on mismatch read", tool)
+			}
+			if _, hasHist := out["history"]; hasHist {
+				t.Fatalf("%s leaked history on mismatch read", tool)
+			}
+			if w, f := fixtureCounts(sf); w != 0 || len(f) != 0 || fixtureGetCount(sf) != 1 {
+				t.Fatalf("%s mismatch read mutated backend: w=%d f=%v g=%d", tool, w, f, fixtureGetCount(sf))
+			}
+		}
+
+		// Writes (both identical old body and replacement body) return conflict with safe fields and no content, no write, no retire.
+		for _, wArgs := range []map[string]any{
+			{"key": key, "content": origBody, "kind": "meta"},
+			{"key": key, "content": "New replacement v2", "expected_version": 1},
+		} {
+			sf.resetCounters()
+			out, isErr := callSharedRemember(t, s.URL, wArgs)
+			if !isErr || out["stored"] != false || out["found"] != false || out["status"] != "conflict" || out["error_code"] != "STALE_SLOT_CONFLICT" ||
+				out["reason"] != "content_mismatch" || out["current_version"] != float64(1) || out["current_memory_id"] != id1 {
+				t.Fatalf("mismatch write (%v) unexpected: isErr=%v out=%#v", wArgs, isErr, out)
+			}
+			raw := mustJSON(out)
+			if strings.Contains(raw, origBody) || strings.Contains(raw, extContent) {
+				t.Fatalf("mismatch write leaked content")
+			}
+			if w, f := fixtureCounts(sf); w != 0 || len(f) != 0 || fixtureGetCount(sf) != 1 {
+				t.Fatalf("mismatch write performed backend write/forget: w=%d f=%v g=%d", w, f, fixtureGetCount(sf))
+			}
+		}
+
+		// Slot and externally edited row remain untouched.
+		slot, _ := b.sharedStore.getSlotByKey(ctx, key)
+		if slot == nil || slot.Version != 1 || slot.CurrentMemoryID != id1 {
+			t.Fatalf("slot mutated on mismatch: %#v", slot)
+		}
+		sf.mu.Lock()
+		gotExt := sf.privateByBank["default"][id1]["content"]
+		sf.mu.Unlock()
+		if gotExt != extContent {
+			t.Fatalf("external default row clobbered: got=%v", gotExt)
+		}
+
+		// ID mismatch from backend mnemosyne_get also conflicts cleanly without writes/retires.
+		sf.resetCounters()
+		sf.setCustomGetResult(jsonTextToolResult(map[string]any{
+			"status": "ok",
+			"memory": map[string]any{"id": "unexpected_other_id", "content": computeSurfaceContent(origBody, "meta")},
+		}, false), true)
+		idMisOut, idMisErr := callSharedRemember(t, s.URL, map[string]any{"key": key, "content": "Attempt"})
+		if !idMisErr || idMisOut["error_code"] != "STALE_SLOT_CONFLICT" || idMisOut["reason"] != "id_mismatch" {
+			t.Fatalf("expected id_mismatch conflict, got isErr=%v out=%#v", idMisErr, idMisOut)
+		}
+		if w, f := fixtureCounts(sf); w != 0 || len(f) != 0 || fixtureGetCount(sf) != 1 {
+			t.Fatalf("id_mismatch caused unexpected backend calls: w=%d f=%v g=%d", w, f, fixtureGetCount(sf))
+		}
+	})
+
+	t.Run("unrelated_id_ownership_and_dedup_skip_retirement", func(t *testing.T) {
+		sf := newSQLiteSharedFixture(t)
+		b, s, _ := startReliabilityBridge(t, sf, true)
+		ctx := context.Background()
+
+		// 1. Existing default row matches ID/content, but ownership metadata is missing or belongs to another key,
+		//    even if local slot erroneously had OwnedMemoryID=true: read succeeds, update skips retirement!
+		for _, tc := range []struct {
+			name     string
+			key      string
+			metadata string
+		}{
+			{"missing_shared_key_metadata", "unowned:meta:missing", "{}"},
+			{"different_shared_key_metadata", "unowned:meta:other", `{"shared_key":"true:owner:key"}`},
+		} {
+			body := "Shared-looking private row " + tc.name
+			surf := computeSurfaceContent(body, "meta")
+			sf.mu.Lock()
+			sf.nextDefaultSeq++
+			foreignID := fmt.Sprintf("priv_foreign_%03d", sf.nextDefaultSeq)
+			sf.privateByBank["default"][foreignID] = map[string]any{
+				"id":       foreignID,
+				"content":  surf,
+				"metadata": tc.metadata,
+			}
+			sf.mu.Unlock()
+
+			if err := b.sharedStore.recordKeyUpsert(ctx, nil, sharedKeySlot{
+				Key: tc.key, CurrentMemoryID: foreignID, Version: 1, Kind: "meta",
+				Content: surf, Body: body, Importance: 0.8, Veracity: "unknown",
+				MetadataJSON: "{}", OwnedMemoryID: true, CreatedAt: "2026-12-20T00:00:00Z", UpdatedAt: "2026-12-20T00:00:00Z",
+			}); err != nil {
+				t.Fatal(err)
+			}
+
+			// Read preserves valid behavior.
+			gOut, gErr := callToolWithStatus(t, s.URL, "mnemosyne_shared_get", map[string]any{"key": tc.key}, "codex")
+			if gErr || gOut["found"] != true || gOut["status"] != "ok" || gOut["memory_id"] != foreignID {
+				t.Fatalf("%s read failed: isErr=%v out=%#v", tc.name, gErr, gOut)
+			}
+
+			// Update succeeds and non-destructively skips retiring foreignID.
+			sf.resetCounters()
+			uOut, uErr := callSharedRemember(t, s.URL, map[string]any{"key": tc.key, "content": "New owned v2 for " + tc.name})
+			if uErr || uOut["stored"] != true || uOut["version"] != float64(2) {
+				t.Fatalf("%s update failed: isErr=%v out=%#v", tc.name, uErr, uOut)
+			}
+			if w, f := fixtureCounts(sf); w != 1 || len(f) != 0 {
+				t.Fatalf("%s retired unowned row! writes=%d forgets=%v", tc.name, w, f)
+			}
+			sf.mu.Lock()
+			_, stillExists := sf.privateByBank["default"][foreignID]
+			sf.mu.Unlock()
+			if !stillExists {
+				t.Fatalf("%s deleted foreignID %q from default bank", tc.name, foreignID)
+			}
+		}
+
+		// 2. Upstream deduplication returns another key's active ID -> neither key deletes it while shared, and second key never owns it.
+		dedupBody := "Identical content deduplicated by upstream"
+		k1Out, k1Err := callSharedRemember(t, s.URL, map[string]any{"key": "dedup:key1", "content": dedupBody})
+		if k1Err || k1Out["stored"] != true {
+			t.Fatalf("dedup k1 seed failed: %#v", k1Out)
+		}
+		sharedID := k1Out["memory_id"].(string)
+
+		sf.setCustomResult(jsonTextToolResult(map[string]any{"status": "stored", "memory_id": sharedID}, false), true)
+		k2Out, k2Err := callSharedRemember(t, s.URL, map[string]any{"key": "dedup:key2", "content": dedupBody})
+		if k2Err || k2Out["stored"] != true || k2Out["memory_id"] != sharedID {
+			t.Fatalf("dedup k2 seed failed: isErr=%v out=%#v", k2Err, k2Out)
+		}
+
+		// Update k1 -> skipped retiring sharedID because k2 still uses it.
+		sf.resetCounters()
+		if out, isErr := callSharedRemember(t, s.URL, map[string]any{"key": "dedup:key1", "content": "dedup k1 moved on"}); isErr || out["stored"] != true {
+			t.Fatalf("dedup k1 update failed: %#v", out)
+		}
+		if _, f := fixtureCounts(sf); len(f) != 0 {
+			t.Fatalf("k1 retired sharedID still used by k2: %v", f)
+		}
+
+		// Update k2 -> still skips retiring sharedID because k2 does not own it (OwnedMemoryID=false and metadata.shared_key=dedup:key1).
+		sf.resetCounters()
+		if out, isErr := callSharedRemember(t, s.URL, map[string]any{"key": "dedup:key2", "content": "dedup k2 moved on"}); isErr || out["stored"] != true {
+			t.Fatalf("dedup k2 update failed: %#v", out)
+		}
+		if _, f := fixtureCounts(sf); len(f) != 0 {
+			t.Fatalf("k2 retired sharedID it never owned: %v", f)
+		}
+	})
+
+	t.Run("backend_errors_and_unknown_get_responses_never_miss_or_retry", func(t *testing.T) {
+		sf := newSQLiteSharedFixture(t)
+		b, s, logBuf := startReliabilityBridge(t, sf, true)
+		ctx := context.Background()
+
+		const key = "policy:unify:get-errors"
+		secretBody := "SECRET_BODY_UNDER_BACKEND_ERR"
+		r1, err1 := callSharedRemember(t, s.URL, map[string]any{"key": key, "content": secretBody})
+		if err1 || r1["stored"] != true {
+			t.Fatalf("seed failed: %#v", r1)
+		}
+		id1 := r1["memory_id"].(string)
+
+		badGetResults := []struct {
+			name   string
+			res    map[string]any
+			secret string
+		}{
+			{"isError_true", jsonTextToolResult(map[string]any{"status": "error", "message": "SECRET_GET_EXC_999"}, true), "SECRET_GET_EXC_999"},
+			{"malformed_json", rawTextToolResult("{bad json", false), ""},
+			{"status_ok_missing_memory", jsonTextToolResult(map[string]any{"status": "ok"}, false), ""},
+			{"status_not_found_missing_memory_id", jsonTextToolResult(map[string]any{"status": "not_found"}, false), ""},
+			{"status_not_found_empty_memory_id", jsonTextToolResult(map[string]any{"status": "not_found", "memory_id": ""}, false), ""},
+			{"status_not_found_null_memory_id", jsonTextToolResult(map[string]any{"status": "not_found", "memory_id": nil}, false), ""},
+			{"status_not_found_contradictory_memory_id", jsonTextToolResult(map[string]any{"status": "not_found", "memory_id": "other_id_999"}, false), ""},
+			{"status_not_found_found_true", jsonTextToolResult(map[string]any{"status": "not_found", "memory_id": id1, "found": true}, false), ""},
+			{"status_not_found_with_memory", jsonTextToolResult(map[string]any{"status": "not_found", "memory_id": id1, "memory": map[string]any{"id": id1}}, false), ""},
+			{"unknown_status", jsonTextToolResult(map[string]any{"status": "error", "error": "SECRET_ERR_ABC"}, false), "SECRET_ERR_ABC"},
+		}
+
+		for _, bg := range badGetResults {
+			for _, op := range []struct {
+				tool string
+				args map[string]any
+			}{
+				{"mnemosyne_shared_get", map[string]any{"key": key}},
+				{"mnemosyne_get", map[string]any{"key": key}},
+				{"mnemosyne_shared_remember", map[string]any{"key": key, "content": "Attempt update"}},
+			} {
+				sf.resetCounters()
+				logBuf.Reset()
+				sf.setCustomGetResult(bg.res, true)
+				out, isErr := callToolWithStatus(t, s.URL, op.tool, op.args, "codex")
+				if !isErr || out["error_code"] != "BACKEND_OUTCOME_UNKNOWN" || out["found"] == true {
+					t.Fatalf("%s/%s expected BACKEND_OUTCOME_UNKNOWN isErr=true, got isErr=%v out=%#v", bg.name, op.tool, isErr, out)
+				}
+				raw := mustJSON(out)
+				if strings.Contains(raw, secretBody) || (bg.secret != "" && (strings.Contains(raw, bg.secret) || strings.Contains(logBuf.String(), bg.secret))) {
+					t.Fatalf("%s/%s leaked secret or cached body", bg.name, op.tool)
+				}
+				if w, f := fixtureCounts(sf); w != 0 || len(f) != 0 || fixtureGetCount(sf) != 1 {
+					t.Fatalf("%s/%s retried or wrote unexpectedly: w=%d f=%v g=%d", bg.name, op.tool, w, f, fixtureGetCount(sf))
+				}
+			}
+		}
+
+		// JSON-RPC error on mnemosyne_get verification propagates as RPC error across read & write with no retries.
+		for _, op := range []struct {
+			tool string
+			args map[string]any
+		}{
+			{"mnemosyne_shared_get", map[string]any{"key": key}},
+			{"mnemosyne_get", map[string]any{"key": key}},
+			{"mnemosyne_shared_remember", map[string]any{"key": key, "content": "Attempt rpc fail"}},
+		} {
+			sf.resetCounters()
+			logBuf.Reset()
+			sf.setCustomGetRPCError(-32002, "get rpc failure", true)
+			_, resp, _ := rpc(t, s.URL, "tools/call", map[string]any{"name": op.tool, "arguments": op.args})
+			if rpcErr, ok := resp["error"].(map[string]any); !ok || rpcErr["code"] != float64(-32002) {
+				t.Fatalf("%s expected JSON-RPC -32002, got %#v", op.tool, resp)
+			}
+			if !strings.Contains(logBuf.String(), "outcome=rpc_error") {
+				t.Fatalf("%s expected outcome=rpc_error in logs, got %s", op.tool, logBuf.String())
+			}
+			if w, f := fixtureCounts(sf); w != 0 || len(f) != 0 || fixtureGetCount(sf) != 1 {
+				t.Fatalf("%s rpc error caused extra calls: w=%d f=%v g=%d", op.tool, w, f, fixtureGetCount(sf))
+			}
+		}
+
+		slot, sErr := b.sharedStore.getSlotByKey(ctx, key)
+		if sErr != nil || slot == nil || slot.Version != 1 || slot.CurrentMemoryID != id1 {
+			t.Fatalf("slot corrupted after backend errors: slot=%#v err=%v", slot, sErr)
 		}
 	})
 }
