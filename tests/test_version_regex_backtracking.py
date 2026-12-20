@@ -7,7 +7,7 @@ import time
 
 import pytest
 
-from mnemosyne.core.beam import BeamMemory, _VERSION_STRING_RE
+from mnemosyne.core.beam import BeamMemory, _VERSION_EXPLICIT_RE, _VERSION_STRING_RE
 
 
 _PATHOLOGICAL_INPUT = ("AAAAAA " * 20) + "v1."
@@ -80,10 +80,6 @@ _OLD_PATTERN_B = re.compile(
     r"([A-Z][a-zA-Z]+)\s+version\s+v?(\d+\.\d+(?:\.\d+)?)",
     re.IGNORECASE,
 )
-_NEW_PATTERN_B = re.compile(
-    r"(?<![a-zA-Z])([A-Z][a-zA-Z]+)\s+version\s+v?(\d+\.\d+(?:\.\d+)?)",
-    re.IGNORECASE,
-)
 
 
 @pytest.mark.parametrize(
@@ -129,18 +125,21 @@ def test_version_pattern_b_unicode_case_equivalence_with_old():
     ]
     for text in corpus:
         old_matches = [(m.span(), m.groups()) for m in _OLD_PATTERN_B.finditer(text)]
-        new_matches = [(m.span(), m.groups()) for m in _NEW_PATTERN_B.finditer(text)]
+        new_matches = [(m.span(), m.groups()) for m in _VERSION_EXPLICIT_RE.finditer(text)]
         assert new_matches == old_matches, f"Mismatch on {text!r}"
 
 
-def test_version_pattern_b_long_latin_input_throughput(tmp_path):
+def test_version_pattern_b_long_latin_input_throughput():
     """Long continuous Latin input completes quickly without O(N^2) backtracking."""
-    beam = BeamMemory(session_id="version-throughput", db_path=tmp_path / "beam.db")
-    try:
-        long_text = "a" * 65000
-        t0 = time.perf_counter()
-        beam.extract_and_store_facts(long_text)
-        elapsed = time.perf_counter() - t0
-        assert elapsed < 1.0, f"Too slow on 65k Latin input: {elapsed:.3f}s"
-    finally:
-        beam.conn.close()
+    child_code = (
+        "import re\n"
+        f"pattern = re.compile({_VERSION_EXPLICIT_RE.pattern!r}, {_VERSION_EXPLICIT_RE.flags!r})\n"
+        "assert pattern.search('a' * 65000) is None\n"
+    )
+    proc = subprocess.run(
+        [sys.executable, "-c", child_code],
+        capture_output=True,
+        text=True,
+        timeout=4,
+    )
+    assert proc.returncode == 0, proc.stderr

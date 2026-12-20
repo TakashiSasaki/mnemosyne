@@ -320,6 +320,12 @@ import re
 _VERSION_STRING_RE = re.compile(
     r'([A-Z][a-zA-Z]+(?:\s+[A-Z][a-zA-Z]+)*)\s+v?(\d+\.\d+(?:\.\d+)?)'
 )
+# Anchor left boundary to avoid O(N^2) backtracking on long letter runs;
+# any valid match must start at the earliest letter of a maximal run.
+_VERSION_EXPLICIT_RE = re.compile(
+    r'(?<![a-zA-Z])([A-Z][a-zA-Z]+)\s+version\s+v?(\d+\.\d+(?:\.\d+)?)',
+    re.IGNORECASE,
+)
 
 # On Fly.io and other ephemeral VMs, only ~/.hermes is persisted.
 # Default to the legacy Hermes path so memories survive restarts.
@@ -8760,7 +8766,7 @@ class BeamMemory:
             counts["version"] += 1
         # Pattern B: "PostgreSQL version 14.2", "Python version 3.11" (explicit 'version' word)
         _seen_versions = set()  # dedup across patterns
-        for m in _re.finditer(r'(?<![a-zA-Z])([A-Z][a-zA-Z]+)\s+version\s+v?(\d+\.\d+(?:\.\d+)?)', content, _re.IGNORECASE):
+        for m in _VERSION_EXPLICIT_RE.finditer(content):
             name = m.group(1).strip()
             ver = m.group(2)
             # Skip common verbs/prefixes that get caught as name prefixes
