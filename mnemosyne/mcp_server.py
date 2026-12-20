@@ -100,7 +100,12 @@ except ImportError:
     AccessToken = None
 
 from mnemosyne import __version__
-from mnemosyne.mcp_tools import get_tool_definitions, handle_tool_call
+from mnemosyne.mcp_tools import (
+    _extract_full_get_v1_ids,
+    _handle_get_with_full_get_v1,
+    get_tool_definitions,
+    handle_tool_call,
+)
 from mnemosyne.runtime_context import set_request_token_name  # noqa: F401 (used in middleware)
 
 # ---------------------------------------------------------------------------
@@ -509,7 +514,20 @@ def _build_mcp_server() -> Server:
             candidate_name = getattr(params, "name", "")
             if type(candidate_name) is str:
                 tool_name = candidate_name
-            result = handle_tool_call(tool_name, params.arguments or {})
+            arguments = params.arguments or {}
+            result_meta = None
+            extra_ids = (
+                _extract_full_get_v1_ids(
+                    arguments.get("memory_id"),
+                    getattr(params, "meta", None),
+                )
+                if tool_name == "mnemosyne_get" and isinstance(arguments, dict)
+                else None
+            )
+            if extra_ids:
+                result, result_meta = _handle_get_with_full_get_v1(arguments, extra_ids)
+            else:
+                result = handle_tool_call(tool_name, arguments)
             content = [TextContent(type="text", text=json.dumps(result, indent=2, default=str))]
             error_code = result.get("error") if isinstance(result, dict) else None
             is_error = (
@@ -518,6 +536,8 @@ def _build_mcp_server() -> Server:
                 and type(error_code) is str
                 and error_code in {"batch_validation_failed", "batch_failed"}
             )
+            if result_meta is not None:
+                return CallToolResult(content=content, is_error=is_error, meta=result_meta)
             return CallToolResult(content=content, is_error=is_error)
         except Exception as e:
             if tool_name == "mnemosyne_batch":

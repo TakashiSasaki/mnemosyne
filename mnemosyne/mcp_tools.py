@@ -11,7 +11,7 @@ Usage:
 All imports are guarded — this module loads safely even if mcp is not installed.
 """
 
-from typing import TYPE_CHECKING, Dict, Any, List, TypeAlias
+from typing import TYPE_CHECKING, Dict, Any, List, Optional, Tuple, TypeAlias
 import copy
 import json
 import logging
@@ -763,17 +763,143 @@ def _handle_remember_media(arguments: Dict[str, Any]) -> Dict[str, Any]:
     return payload
 
 
-def _handle_get(arguments: Dict[str, Any]) -> Dict[str, Any]:
-    """Handle mnemosyne_get tool call."""
+_FULL_GET_META_KEY = "mnemosyne.local/fullGetV1"
+_FULL_GET_MAX_EXTRAS = 9
+_FULL_GET_MAX_ID_CHARS = 256
+_FULL_GET_MAX_BYTES = 2 * 1024 * 1024
+_FULL_GET_META_ENVELOPE_BYTES = len(
+    f'{{"_meta":{{"{_FULL_GET_META_KEY}":[]}}}}'.encode("utf-8")
+)
+
+
+def _extract_full_get_v1_ids(primary_id: Any, request_meta: Any) -> Optional[List[str]]:
+    """Validate and return ordered extra IDs for the internal fullGetV1 MCP extension."""
+    if type(primary_id) is not str or not primary_id or len(primary_id) > _FULL_GET_MAX_ID_CHARS:
+        return None
+    if not isinstance(request_meta, dict) or _FULL_GET_META_KEY not in request_meta:
+        return None
+    raw_ids = request_meta[_FULL_GET_META_KEY]
+    if type(raw_ids) is not list or not (1 <= len(raw_ids) <= _FULL_GET_MAX_EXTRAS):
+        return None
+    seen = {primary_id}
+    extra_ids: List[str] = []
+    for item in raw_ids:
+        if type(item) is not str or not item or len(item) > _FULL_GET_MAX_ID_CHARS:
+            return None
+        if item in seen:
+            return None
+        seen.add(item)
+        extra_ids.append(item)
+    return extra_ids
+
+
+def _format_get_payload(memory_id: Any, raw: Any) -> Dict[str, Any]:
+    if raw is None:
+        return {"status": "not_found", "memory_id": memory_id}
+    return {"status": "ok", "memory": _serialize(raw)}
+
+
+def _serialize_full_get_v1_entry(extra_id: str, raw: Any) -> Optional[Tuple[Dict[str, Any], int]]:
+    """Build and conservatively size a single fullGetV1 entry, or None if unusable."""
+    if raw is None:
+        entry: Dict[str, Any] = {"id": extra_id, "status": "not_found"}
+    else:
+        if not isinstance(raw, dict):
+            return None
+        if type(raw.get("id")) is not str or raw["id"] != extra_id:
+            return None
+        content = raw.get("content")
+        if type(content) is not str:
+            return None
+        entry = {
+            "id": extra_id,
+            "status": "ok",
+            "content": content,
+        }
+        if "metadata" in raw:
+            try:
+                entry["metadata"] = _serialize(raw["metadata"])
+            except Exception:
+                return None
+    try:
+        utf8_bytes = len(
+            json.dumps(
+                entry,
+                ensure_ascii=False,
+                allow_nan=False,
+                separators=(",", ":"),
+            ).encode("utf-8")
+        )
+        ascii_bytes = len(
+            json.dumps(
+                entry,
+                ensure_ascii=True,
+                allow_nan=False,
+                separators=(",", ":"),
+            ).encode("utf-8")
+        )
+    except Exception:
+        return None
+    return entry, max(utf8_bytes, ascii_bytes)
+
+
+def _execute_get(
+    arguments: Dict[str, Any],
+    extra_ids: Optional[List[str]] = None,
+) -> Tuple[Dict[str, Any], Optional[Dict[str, Any]]]:
+    """Execute mnemosyne_get and optionally look up fullGetV1 extra IDs on the same instance."""
     memory_id = arguments.get("memory_id", "")
     if not memory_id:
-        return {"error": "memory_id is required"}
+        return {"error": "memory_id is required"}, None
     bank = _resolve_bank(arguments)
-    mem = _create_instance(author_id=arguments.get("author_id"), author_type=arguments.get("author_type"), channel_id=arguments.get("channel_id"), bank=bank)
-    result = mem.get(memory_id)
-    if result is None:
-        return {"status": "not_found", "memory_id": memory_id}
-    return {"status": "ok", "memory": _serialize(result)}
+    mem = _create_instance(
+        author_id=arguments.get("author_id"),
+        author_type=arguments.get("author_type"),
+        channel_id=arguments.get("channel_id"),
+        bank=bank,
+    )
+    primary_payload = _format_get_payload(memory_id, mem.get(memory_id))
+    if not extra_ids:
+        return primary_payload, None
+
+    primary_text = json.dumps(primary_payload, indent=2, default=str)
+    if len(json.dumps(primary_text, ensure_ascii=False).encode("utf-8")) > _FULL_GET_MAX_BYTES:
+        return primary_payload, None
+
+    extra_entries: List[Dict[str, Any]] = []
+    used_bytes = _FULL_GET_META_ENVELOPE_BYTES
+    for extra_id in extra_ids:
+        try:
+            raw = mem.get(extra_id)
+            formatted = _serialize_full_get_v1_entry(extra_id, raw)
+        except Exception:
+            break
+        if formatted is None:
+            break
+        entry, entry_bytes = formatted
+        separator_bytes = 1 if extra_entries else 0
+        if used_bytes + separator_bytes + entry_bytes > _FULL_GET_MAX_BYTES:
+            break
+        extra_entries.append(entry)
+        used_bytes += separator_bytes + entry_bytes
+
+    if not extra_entries:
+        return primary_payload, None
+    return primary_payload, {_FULL_GET_META_KEY: extra_entries}
+
+
+def _handle_get_with_full_get_v1(
+    arguments: Dict[str, Any],
+    extra_ids: List[str],
+) -> Tuple[Dict[str, Any], Optional[Dict[str, Any]]]:
+    """Execute mnemosyne_get with per-request fullGetV1 lookup reuse."""
+    return _execute_get(arguments, extra_ids)
+
+
+def _handle_get(arguments: Dict[str, Any]) -> Dict[str, Any]:
+    """Handle mnemosyne_get tool call."""
+    payload, _ = _execute_get(arguments)
+    return payload
 
 
 def _handle_triple_add(arguments: Dict[str, Any]) -> Dict[str, Any]:
