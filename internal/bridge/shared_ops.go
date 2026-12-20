@@ -1338,7 +1338,7 @@ func validateSharedWriteResult(res *mcp.CallToolResult, unifyToDefault bool) sha
 		errorCode:    "BACKEND_OUTCOME_UNKNOWN",
 		errorMessage: "backend returned an ambiguous or malformed response; write outcome is unknown",
 	}
-	payload, ok := decodeVerifiedToolPayload(res)
+	payload, ok := decodeVerifiedToolPayloadStrict(res)
 	if !ok {
 		return unknown
 	}
@@ -1541,7 +1541,7 @@ func parseBackendGetResult(res *mcp.CallToolResult, slot *sharedKeySlot) (unifie
 	if res == nil || res.IsError {
 		return unifiedSlotBackendError, "", nil, nil, "", false
 	}
-	payload, ok := decodeVerifiedToolPayload(res)
+	payload, ok := decodeVerifiedToolPayloadStrict(res)
 	if !ok {
 		return unifiedSlotBackendError, "", nil, nil, "", false
 	}
@@ -1549,12 +1549,13 @@ func parseBackendGetResult(res *mcp.CallToolResult, slot *sharedKeySlot) (unifie
 	statusStr, hasStatus, statusOK := strictJSONString(payload, "status")
 	errStr, hasErr, errOK := strictJSONString(payload, "error")
 	errCodeStr, _, errCodeOK := strictJSONString(payload, "error_code")
+	bankStr, hasBank, bankOK := strictJSONString(payload, "bank")
 	okBool, hasOK, okFieldOK := strictJSONBool(payload, "ok")
 	foundBool, hasFound, foundFieldOK := strictJSONBool(payload, "found")
-	if !statusOK || !errOK || !errCodeOK || !okFieldOK || !foundFieldOK {
+	if !statusOK || !errOK || !errCodeOK || !bankOK || !okFieldOK || !foundFieldOK {
 		return unifiedSlotBackendError, "", nil, nil, "", false
 	}
-	if (hasErr && errStr != "") || strings.TrimSpace(errCodeStr) != "" || (hasOK && !okBool) {
+	if (hasErr && errStr != "") || strings.TrimSpace(errCodeStr) != "" || (hasOK && !okBool) || (hasBank && bankStr != "default") {
 		return unifiedSlotBackendError, "", nil, nil, "", false
 	}
 

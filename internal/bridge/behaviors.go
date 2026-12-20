@@ -1386,6 +1386,10 @@ func applyPrimaryGetResult(b *Bridge, item map[string]any, expectedID, expectedB
 			markFullGetUnfetched(item, anyTruncated)
 			return "failed", false
 		}
+		if topID, hasTopID, topIDOK := strictJSONString(getPayload, "memory_id"); !topIDOK || (hasTopID && topID != expectedID) {
+			markFullGetUnfetched(item, anyTruncated)
+			return "failed", false
+		}
 		mem, ok := getPayload["memory"].(map[string]any)
 		if !ok {
 			markFullGetUnfetched(item, anyTruncated)
@@ -1406,6 +1410,10 @@ func applyPrimaryGetResult(b *Bridge, item map[string]any, expectedID, expectedB
 		return "fetched", true
 	case "not_found":
 		if hasFound && foundBool {
+			markFullGetUnfetched(item, anyTruncated)
+			return "failed", false
+		}
+		if memRaw, hasMem := getPayload["memory"]; hasMem && memRaw != nil {
 			markFullGetUnfetched(item, anyTruncated)
 			return "failed", false
 		}

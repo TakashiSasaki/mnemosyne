@@ -619,6 +619,18 @@ func TestStrictFullGetAndUnifiedValidation(t *testing.T) {
 				want:    "failed",
 			},
 			{
+				name:    "not_found_with_non_null_memory_rejected",
+				res:     &mcp.CallToolResult{Content: []mcp.Content{&mcp.TextContent{Text: `{"status":"not_found","memory_id":"id-a","memory":{"id":"id-a"}}`}}},
+				expBank: "default",
+				want:    "failed",
+			},
+			{
+				name:    "ok_with_mismatched_top_memory_id_rejected",
+				res:     &mcp.CallToolResult{Content: []mcp.Content{&mcp.TextContent{Text: `{"status":"ok","memory_id":"other-id","memory":{"id":"id-a","content":"x"}}`}}},
+				expBank: "default",
+				want:    "failed",
+			},
+			{
 				name:    "multi_json_rejected",
 				res:     &mcp.CallToolResult{Content: []mcp.Content{&mcp.TextContent{Text: `{"status":"ok","memory":{"id":"id-a","content":"x"}}{"extra":1}`}}},
 				expBank: "default",
@@ -716,6 +728,19 @@ func TestStrictFullGetAndUnifiedValidation(t *testing.T) {
 			if v.verdict != tc.want {
 				t.Fatalf("%s: got %v, want %v", tc.name, v.verdict, tc.want)
 			}
+		}
+		// Conflicting bank only in structuredContent must be rejected.
+		res := &mcp.CallToolResult{
+			Content:           []mcp.Content{&mcp.TextContent{Text: `{"status":"stored","memory_id":"m1"}`}},
+			StructuredContent: map[string]any{"status": "stored", "memory_id": "m1", "bank": "other"},
+		}
+		if v := validateSharedWriteResult(res, true); v.verdict != sharedWriteVerdictUnknown {
+			t.Fatalf("expected structuredContent bank conflict to be rejected, got %v", v.verdict)
+		}
+		// parseBackendGetResult must reject non-default bank.
+		getRes := &mcp.CallToolResult{Content: []mcp.Content{&mcp.TextContent{Text: `{"status":"ok","bank":"other","memory":{"id":"m1","content":"c"}}`}}}
+		if st, _, _, _, _, _ := parseBackendGetResult(getRes, &sharedKeySlot{CurrentMemoryID: "m1", Content: "c"}); st != unifiedSlotBackendError {
+			t.Fatalf("expected unifiedSlotBackendError for non-default bank, got %v", st)
 		}
 	})
 }
