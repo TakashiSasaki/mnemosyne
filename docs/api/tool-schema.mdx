@@ -2,8 +2,8 @@
 title: "MCP Tool Schema"
 version: 4.0.0
 tool_count: 38
-mcp_tool_count: 30
-plugin_only_tool_count: 8
+mcp_tool_count: 31
+plugin_only_tool_count: 7
 generated_at: "auto"
 ---
 
@@ -13,13 +13,13 @@ generated_at: "auto"
 > Source: `mnemosyne/tool_schemas.py` and `mnemosyne/mcp_tools.py`.
 > Regenerate with `python3 scripts/generate-docs.py`.
 
-Mnemosyne declares **38 tools**. Of those, **30 are callable over MCP** (stdio, SSE and Streamable HTTP), and **8 are implemented only in the Hermes provider** and are not reachable through the MCP server.
+Mnemosyne declares **38 tools**. Of those, **31 are callable over MCP** (stdio, SSE and Streamable HTTP), and **7 are implemented only in the Hermes provider** and are not reachable through the MCP server.
 
 The split is real and worth respecting: calling a plugin-only tool over MCP raises `Unknown tool`. The counts above are derived from `mnemosyne/mcp_tools.py::_TOOL_HANDLERS`, so they cannot drift from the code.
 
 ---
 
-## Tools available over MCP (30)
+## Tools available over MCP (31)
 
 ### 1. `mnemosyne_batch`
 
@@ -305,7 +305,18 @@ Add a temporal fact triple (subject, predicate, object) to the knowledge graph. 
 | `confidence` | `number` | no | `1.0` |
 | `supersede` | `boolean` | no | `true` |
 
-### 28. `mnemosyne_triple_query`
+### 28. `mnemosyne_triple_end`
+
+Expire a fact in the knowledge graph WITHOUT replacing it (e.g. a relationship that simply ended). Closes all open triples for subject+predicate, or only the one matching object when given. Use mnemosyne_triple_add instead when a new value replaces the old.
+
+| Parameter | Type | Required | Default |
+|-----------|------|----------|---------|
+| `subject` | `string` | yes | *(none)* |
+| `predicate` | `string` | yes | *(none)* |
+| `object` | `string` | no | *(unset)* |
+| `valid_until` | `string` | no | *(unset)* |
+
+### 29. `mnemosyne_triple_query`
 
 Query the temporal knowledge graph for facts matching subject/predicate/object patterns. Subject match is case-insensitive. Pass as_of to query facts valid on a past date.
 
@@ -316,7 +327,7 @@ Query the temporal knowledge graph for facts matching subject/predicate/object p
 | `object` | `string` | no | *(unset)* |
 | `as_of` | `string` | no | *(unset)* |
 
-### 29. `mnemosyne_update`
+### 30. `mnemosyne_update`
 
 Update the content or importance of an existing memory by ID.
 
@@ -326,7 +337,7 @@ Update the content or importance of an existing memory by ID.
 | `content` | `string` | no | *(none)* |
 | `importance` | `number` | no | *(none)* |
 
-### 30. `mnemosyne_validate`
+### 31. `mnemosyne_validate`
 
 Attest, update, or invalidate a memory the caller did not necessarily author. Supports collaborative ownership: any agent can validate any memory in either the private bank or the shared surface. The original author is preserved; validator + validated_at are updated to record the most recent attester. A 3-entry ring buffer keeps lightweight history. Actions: 'attest' (confirm correctness), 'update' (replace content), 'invalidate' (mark superseded), 'delete' (remove).
 
@@ -342,7 +353,7 @@ Attest, update, or invalidate a memory the caller did not necessarily author. Su
 
 ---
 
-## Hermes plugin only, NOT available over MCP (8)
+## Hermes plugin only, NOT available over MCP (7)
 
 These schemas exist in `mnemosyne/tool_schemas.py` and are implemented by the Hermes provider adapters under `hermes_memory_provider/`. They have no entry in `_TOOL_HANDLERS`, so an MCP client that calls them gets an error.
 
@@ -399,14 +410,3 @@ Push local memory changes to a remote Mnemosyne sync server. Only events created
 Show Mnemosyne sync status: device ID, last cursor, event count, remote URL, and encryption state.
 
 *No parameters.*
-
-### 8. `mnemosyne_triple_end`
-
-Expire a fact in the knowledge graph WITHOUT replacing it (e.g. a relationship that simply ended). Closes all open triples for subject+predicate, or only the one matching object when given. Use mnemosyne_triple_add instead when a new value replaces the old.
-
-| Parameter | Type | Required | Default |
-|-----------|------|----------|---------|
-| `subject` | `string` | yes | *(none)* |
-| `predicate` | `string` | yes | *(none)* |
-| `object` | `string` | no | *(unset)* |
-| `valid_until` | `string` | no | *(unset)* |
