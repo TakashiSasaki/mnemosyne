@@ -667,8 +667,11 @@ func TestDefaultBankSchemaGuidanceAndWarningLog(t *testing.T) {
 	if out["status"] != "stored" {
 		t.Fatalf("expected non-default bank call to succeed, got %#v", out)
 	}
-	if !strings.Contains(logBuf.String(), "non-default memory bank requested") || !strings.Contains(logBuf.String(), "custom_isolated") {
-		t.Fatalf("expected warning log for non-default bank, got: %s", logBuf.String())
+	if !strings.Contains(logBuf.String(), "non-default memory bank requested") || !strings.Contains(logBuf.String(), "bank_scope=non_default") || !strings.Contains(logBuf.String(), "call_ref=") {
+		t.Fatalf("expected redacted warning log for non-default bank, got: %s", logBuf.String())
+	}
+	if strings.Contains(logBuf.String(), "custom_isolated") {
+		t.Fatalf("warning log leaked raw non-default bank name: %s", logBuf.String())
 	}
 }
 

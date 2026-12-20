@@ -286,7 +286,7 @@ func TestRecallFullSingleCompletionSharedRefAndCounters(t *testing.T) {
 	_ = b.Close()
 
 	logText := logs.String()
-	for _, forbidden := range []string{"secret-query-token", "secret-id-", "secret-preview-", "secret-full-"} {
+	for _, forbidden := range []string{"secret-query-token", "secret-id-", "secret-preview-", "secret-full-", "custom_bank", "fixture-client"} {
 		if strings.Contains(logText, forbidden) {
 			t.Fatalf("log leaked %q: %s", forbidden, logText)
 		}
@@ -570,6 +570,152 @@ func TestFullGetV1Outcomes(t *testing.T) {
 		comps := parseCompletions(t, logs)
 		if len(comps) != 1 || comps[0].Outcome != "ok" || comps[0].FullFailed != 2 || comps[0].FullPartials != 1 || comps[0].BackendCalls != 2 || comps[0].BackendErrors != 1 {
 			t.Fatalf("unexpected timeout partial completion: %+v", comps)
+		}
+	})
+}
+
+func TestStrictFullGetAndUnifiedValidation(t *testing.T) {
+	t.Run("primary_missing_id_and_contradictions_rejected", func(t *testing.T) {
+		cases := []struct {
+			name    string
+			res     *mcp.CallToolResult
+			expBank string
+			want    string
+		}{
+			{
+				name:    "missing_memory_id_on_ok",
+				res:     &mcp.CallToolResult{Content: []mcp.Content{&mcp.TextContent{Text: `{"status":"ok","memory":{"content":"x"}}`}}},
+				expBank: "default",
+				want:    "failed",
+			},
+			{
+				name:    "missing_memory_id_on_not_found",
+				res:     &mcp.CallToolResult{Content: []mcp.Content{&mcp.TextContent{Text: `{"status":"not_found"}`}}},
+				expBank: "default",
+				want:    "failed",
+			},
+			{
+				name:    "wrong_explicit_bank",
+				res:     &mcp.CallToolResult{Content: []mcp.Content{&mcp.TextContent{Text: `{"status":"ok","bank":"other","memory":{"id":"id-a","content":"x"}}`}}},
+				expBank: "default",
+				want:    "failed",
+			},
+			{
+				name:    "named_bank_matches",
+				res:     &mcp.CallToolResult{Content: []mcp.Content{&mcp.TextContent{Text: `{"status":"ok","bank":"named_bank","memory":{"id":"id-a","content":"x"}}`}}},
+				expBank: "named_bank",
+				want:    "fetched",
+			},
+			{
+				name:    "found_false_contradiction_on_ok",
+				res:     &mcp.CallToolResult{Content: []mcp.Content{&mcp.TextContent{Text: `{"status":"ok","found":false,"memory":{"id":"id-a","content":"x"}}`}}},
+				expBank: "default",
+				want:    "failed",
+			},
+			{
+				name:    "error_field_contradiction_on_ok",
+				res:     &mcp.CallToolResult{Content: []mcp.Content{&mcp.TextContent{Text: `{"status":"ok","error":"boom","memory":{"id":"id-a","content":"x"}}`}}},
+				expBank: "default",
+				want:    "failed",
+			},
+			{
+				name:    "multi_json_rejected",
+				res:     &mcp.CallToolResult{Content: []mcp.Content{&mcp.TextContent{Text: `{"status":"ok","memory":{"id":"id-a","content":"x"}}{"extra":1}`}}},
+				expBank: "default",
+				want:    "failed",
+			},
+			{
+				name: "contradictory_structured_content",
+				res: &mcp.CallToolResult{
+					Content:           []mcp.Content{&mcp.TextContent{Text: `{"status":"ok","memory":{"id":"id-a","content":"x"}}`}},
+					StructuredContent: json.RawMessage(`{"status":"not_found","memory_id":"id-a"}`),
+				},
+				expBank: "default",
+				want:    "failed",
+			},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				raw, _ := json.Marshal(tc.res)
+				// Ensure Content text and StructuredContent are serialized in standard MCP wire shape.
+				wire := map[string]any{"content": []map[string]any{{"type": "text", "text": tc.res.Content[0].(*mcp.TextContent).Text}}}
+				if tc.res.StructuredContent != nil {
+					wire["structuredContent"] = tc.res.StructuredContent
+				}
+				raw, _ = json.Marshal(wire)
+				item := map[string]any{"id": "id-a", "truncated": true}
+				anyTrunc := false
+				b := &Bridge{}
+				got, _ := applyPrimaryGetResult(b, item, "id-a", tc.expBank, raw, nil, &anyTrunc)
+				if got != tc.want {
+					t.Fatalf("%s: got %q, want %q", tc.name, got, tc.want)
+				}
+			})
+		}
+	})
+
+	t.Run("extra_entry_strict_fields_and_unicode_ids", func(t *testing.T) {
+		jpID1 := strings.Repeat("あ", 100) // 100 runes <= 256, 300 UTF-8 bytes > 256
+		jpID2 := strings.Repeat("い", 100)
+		jpID3 := strings.Repeat("う", 100)
+		m := newFullGetMockBackend(t)
+		m.recallItems = []map[string]any{
+			{"id": jpID1, "content": "p1", "truncated": true},
+			{"id": jpID2, "content": "p2", "truncated": true},
+			{"id": jpID3, "content": "p3", "truncated": true},
+		}
+		m.handleGet = func(id string, extraIDs []string, callNum int) (map[string]any, map[string]any, bool, int) {
+			if callNum == 1 {
+				return map[string]any{"status": "ok", "memory": map[string]any{"id": id, "content": "full-" + id}},
+					map[string]any{fullGetV1MetaKey: []any{
+						map[string]any{"id": jpID2, "status": "ok", "content": "full-" + jpID2},
+						map[string]any{"id": jpID3, "status": "not_found", "content": "unexpected-field"},
+					}}, false, 200
+			}
+			return map[string]any{"status": "ok", "memory": map[string]any{"id": id, "content": "full-" + id}}, nil, false, 200
+		}
+		_, s, logs := startMockBridge(t, m, nil)
+		res := callToolJSON(t, s.URL, "mnemosyne_recall_full", map[string]any{"query": "q"})
+		if res["any_truncated"] != false {
+			t.Fatalf("expected all unicode IDs fetched, got %v", res)
+		}
+		comps := parseCompletions(t, logs)
+		if comps[0].FullGetV1Hits != 1 || comps[0].FullFetched != 3 {
+			t.Fatalf("expected jpID2 via extension and jpID3 via fallback, got %+v", comps[0])
+		}
+	})
+
+	t.Run("intercept_get_if_shared_unified_records_primary_bytes", func(t *testing.T) {
+		m := newFullGetMockBackend(t)
+		_, s, logs := startMockBridge(t, m, func(cfg *Config) {
+			cfg.UnifySharedToDefault = true
+		})
+		res := callToolJSON(t, s.URL, "mnemosyne_get", map[string]any{"memory_id": "id-a", "store": "surface"})
+		if res["status"] != "ok" {
+			t.Fatalf("unexpected response: %v", res)
+		}
+		comps := parseCompletions(t, logs)
+		if len(comps) != 1 || comps[0].BackendResultBytes == 0 || comps[0].BackendCalls != 1 {
+			t.Fatalf("expected backend_result_bytes > 0 on unified mnemosyne_get, got %+v", comps[0])
+		}
+	})
+
+	t.Run("validate_shared_write_result_unified_bank_check", func(t *testing.T) {
+		for _, tc := range []struct {
+			name string
+			text string
+			want sharedWriteVerdict
+		}{
+			{"default_bank_ok", `{"status":"stored","memory_id":"m1","bank":"default"}`, sharedWriteVerdictStored},
+			{"omitted_bank_ok", `{"status":"stored","memory_id":"m1"}`, sharedWriteVerdictStored},
+			{"non_default_bank_rejected", `{"status":"stored","memory_id":"m1","bank":"other"}`, sharedWriteVerdictUnknown},
+			{"non_string_bank_rejected", `{"status":"stored","memory_id":"m1","bank":123}`, sharedWriteVerdictUnknown},
+		} {
+			res := &mcp.CallToolResult{Content: []mcp.Content{&mcp.TextContent{Text: tc.text}}}
+			v := validateSharedWriteResult(res, true)
+			if v.verdict != tc.want {
+				t.Fatalf("%s: got %v, want %v", tc.name, v.verdict, tc.want)
+			}
 		}
 	})
 }

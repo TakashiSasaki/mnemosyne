@@ -464,7 +464,7 @@ func clientAgentFromMeta(meta mcp.Meta, fallback string) string {
 	return fallback
 }
 
-func (b *Bridge) warnIfNonDefaultBank(toolName string, rawArgs json.RawMessage, callerAgent, callRef string) {
+func (b *Bridge) warnIfNonDefaultBank(toolName string, rawArgs json.RawMessage, callRef string) {
 	if len(rawArgs) == 0 {
 		return
 	}
@@ -483,8 +483,7 @@ func (b *Bridge) warnIfNonDefaultBank(toolName string, rawArgs json.RawMessage, 
 	}
 	b.logger.Warn("non-default memory bank requested",
 		"tool", toolName,
-		"bank", bank,
-		"caller_agent", callerAgent,
+		"bank_scope", "non_default",
 		"call_ref", callRef)
 }
 
@@ -501,7 +500,7 @@ func (b *Bridge) callTool(ctx context.Context, req *mcp.CallToolRequest) (*mcp.C
 
 func (b *Bridge) executeToolCall(ctx context.Context, req *mcp.CallToolRequest, tracker *callTracker) (*mcp.CallToolResult, error) {
 	callerAgent := clientAgentFromMeta(req.Params.Meta, b.defaultAuthor)
-	b.warnIfNonDefaultBank(req.Params.Name, req.Params.Arguments, callerAgent, tracker.callRef)
+	b.warnIfNonDefaultBank(req.Params.Name, req.Params.Arguments, tracker.callRef)
 	if req.Params.Name == "mnemosyne_shared_remember" {
 		res, oc, shErr := b.executeSharedRemember(ctx, req, callerAgent, &tracker.primaryBytes)
 		if oc != "" {

@@ -1306,7 +1306,7 @@ type fullGetTarget struct {
 }
 
 func validFullGetID(id string) bool {
-	return id != "" && len(id) <= maxFullGetIDLen && utf8.RuneCountInString(id) <= maxFullGetIDLen
+	return id != "" && utf8.ValidString(id) && utf8.RuneCountInString(id) <= maxFullGetIDLen
 }
 
 func applyFullGetRecord(item map[string]any, fullContent string, meta any, hasMeta bool) {
@@ -1347,43 +1347,52 @@ func parseFullGetV1Meta(raw json.RawMessage) ([]any, bool) {
 	return entries, ok
 }
 
-func applyPrimaryGetResult(b *Bridge, item map[string]any, expectedID string, getRaw json.RawMessage, getErr error, anyTruncated *bool) (string, bool) {
+func applyPrimaryGetResult(b *Bridge, item map[string]any, expectedID, expectedBank string, getRaw json.RawMessage, getErr error, anyTruncated *bool) (string, bool) {
 	if getErr != nil {
 		markFullGetUnfetched(item, anyTruncated)
 		return "failed", false
 	}
 	getRes, decErr := b.decodeToolResult("mnemosyne_get", getRaw)
-	if decErr != nil || getRes == nil || getRes.IsError || len(getRes.Content) != 1 {
+	if decErr != nil || getRes == nil || getRes.IsError {
 		markFullGetUnfetched(item, anyTruncated)
 		return "failed", false
 	}
-	getTC, ok := getRes.Content[0].(*mcp.TextContent)
+	getPayload, ok := decodeVerifiedToolPayloadStrict(getRes)
 	if !ok {
 		markFullGetUnfetched(item, anyTruncated)
 		return "failed", false
 	}
-	var getPayload map[string]any
-	if err := decodeNumbers(json.RawMessage(getTC.Text), &getPayload); err != nil {
+	errStr, hasErr, errOK := strictJSONString(getPayload, "error")
+	errCodeStr, hasErrCode, errCodeOK := strictJSONString(getPayload, "error_code")
+	okBool, hasOK, okFieldOK := strictJSONBool(getPayload, "ok")
+	foundBool, hasFound, foundFieldOK := strictJSONBool(getPayload, "found")
+	bankStr, hasBank, bankOK := strictJSONString(getPayload, "bank")
+	statusStr, hasStatus, statusOK := strictJSONString(getPayload, "status")
+	if !errOK || !errCodeOK || !okFieldOK || !foundFieldOK || !bankOK || !hasStatus || !statusOK {
 		markFullGetUnfetched(item, anyTruncated)
 		return "failed", false
 	}
-	if getRes.StructuredContent != nil {
-		if rawStruct, ok := getRes.StructuredContent.(json.RawMessage); ok && len(rawStruct) > 0 && string(rawStruct) != "null" {
-			var structMap map[string]any
-			if err := decodeNumbers(rawStruct, &structMap); err != nil || !structuredContentConsistent(getPayload, structMap) {
-				markFullGetUnfetched(item, anyTruncated)
-				return "failed", false
-			}
-		}
+	if (hasErr && strings.TrimSpace(errStr) != "") || (hasErrCode && strings.TrimSpace(errCodeStr) != "") || (hasOK && !okBool) {
+		markFullGetUnfetched(item, anyTruncated)
+		return "failed", false
 	}
-	switch getPayload["status"] {
+	if hasBank && bankStr != expectedBank {
+		markFullGetUnfetched(item, anyTruncated)
+		return "failed", false
+	}
+	switch statusStr {
 	case "ok":
+		if hasFound && !foundBool {
+			markFullGetUnfetched(item, anyTruncated)
+			return "failed", false
+		}
 		mem, ok := getPayload["memory"].(map[string]any)
 		if !ok {
 			markFullGetUnfetched(item, anyTruncated)
 			return "failed", false
 		}
-		if memID, hasID := mem["id"].(string); hasID && memID != expectedID {
+		memID, hasID, memIDOK := strictJSONString(mem, "id")
+		if !hasID || !memIDOK || memID == "" || memID != expectedID {
 			markFullGetUnfetched(item, anyTruncated)
 			return "failed", false
 		}
@@ -1396,7 +1405,12 @@ func applyPrimaryGetResult(b *Bridge, item map[string]any, expectedID string, ge
 		applyFullGetRecord(item, fullContent, meta, hasMeta)
 		return "fetched", true
 	case "not_found":
-		if memID, hasID := getPayload["memory_id"].(string); hasID && memID != "" && memID != expectedID {
+		if hasFound && foundBool {
+			markFullGetUnfetched(item, anyTruncated)
+			return "failed", false
+		}
+		memID, hasID, memIDOK := strictJSONString(getPayload, "memory_id")
+		if !hasID || !memIDOK || memID == "" || memID != expectedID {
 			markFullGetUnfetched(item, anyTruncated)
 			return "failed", false
 		}
@@ -1433,8 +1447,23 @@ func (b *Bridge) fetchSingleFullGet(ctx context.Context, target fullGetTarget, b
 		Name:      "mnemosyne_get",
 		Arguments: json.RawMessage(getArgs),
 	})
-	status, _ := applyPrimaryGetResult(b, target.item, target.id, getRaw, getErr, anyTruncated)
+	status, _ := applyPrimaryGetResult(b, target.item, target.id, bank, getRaw, getErr, anyTruncated)
 	recordFullGetOutcome(tracker, status)
+}
+
+func validFullGetV1EntryFields(entry map[string]any, isOK bool) bool {
+	for k := range entry {
+		switch k {
+		case "id", "status":
+		case "content", "metadata":
+			if !isOK {
+				return false
+			}
+		default:
+			return false
+		}
+	}
+	return true
 }
 
 func applyFullGetV1Extras(extras []fullGetTarget, entries []any, tracker *callTracker, anyTruncated *bool) int {
@@ -1457,6 +1486,9 @@ func applyFullGetV1Extras(extras []fullGetTarget, entries []any, tracker *callTr
 		}
 		switch status {
 		case "ok":
+			if !validFullGetV1EntryFields(entry, true) {
+				return served
+			}
 			fullContent, ok := entry["content"].(string)
 			if !ok {
 				return served
@@ -1467,6 +1499,9 @@ func applyFullGetV1Extras(extras []fullGetTarget, entries []any, tracker *callTr
 			tracker.fullGetV1Hits++
 			served++
 		case "not_found":
+			if !validFullGetV1EntryFields(entry, false) {
+				return served
+			}
 			markFullGetUnfetched(extras[i].item, anyTruncated)
 			tracker.fullNotFound++
 			tracker.fullGetV1Hits++
@@ -1563,7 +1598,7 @@ func (b *Bridge) callRecallFull(ctx context.Context, req *mcp.CallToolRequest) (
 			params.Meta = mcp.Meta{fullGetV1MetaKey: extraIDs}
 		}
 		getRaw, getErr := b.backend.call(ctx, "tools/call", "mnemosyne_get", params)
-		status, usable := applyPrimaryGetResult(b, primary.item, primary.id, getRaw, getErr, &anyTruncated)
+		status, usable := applyPrimaryGetResult(b, primary.item, primary.id, bank, getRaw, getErr, &anyTruncated)
 		recordFullGetOutcome(tracker, status)
 
 		served := 0

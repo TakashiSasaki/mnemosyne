@@ -416,6 +416,9 @@ func (b *Bridge) callSharedGet(ctx context.Context, req *mcp.CallToolRequest) (*
 			Arguments: json.RawMessage(getArgs),
 			Meta:      legacyMeta(req.Params.Meta),
 		})
+		if tracker := callTrackerFromContext(ctx); tracker != nil {
+			tracker.setPrimaryBytes(len(rawResp))
+		}
 		tracker.setPrimaryBytes(len(rawResp))
 		if callErr != nil {
 			oc := "rpc_error"
@@ -542,6 +545,9 @@ func (b *Bridge) interceptGetIfShared(ctx context.Context, req *mcp.CallToolRequ
 			Arguments: json.RawMessage(getArgs),
 			Meta:      legacyMeta(req.Params.Meta),
 		})
+		if tracker := callTrackerFromContext(ctx); tracker != nil {
+			tracker.setPrimaryBytes(len(rawResp))
+		}
 		if callErr != nil {
 			oc := "rpc_error"
 			res, hErr := b.handleBackendCallError(ctx, callErr, &oc)
@@ -1342,9 +1348,13 @@ func validateSharedWriteResult(res *mcp.CallToolResult, unifyToDefault bool) sha
 	errCodeStr, _, errCodeOK := strictJSONString(payload, "error_code")
 	memIDStr, _, memIDOK := strictJSONString(payload, "memory_id")
 	sharedDB, _, sharedDBOK := strictJSONString(payload, "shared_db")
+	bankStr, hasBank, bankOK := strictJSONString(payload, "bank")
 	okBool, hasOK, okFieldOK := strictJSONBool(payload, "ok")
 	storedBool, hasStored, storedFieldOK := strictJSONBool(payload, "stored")
-	if !statusOK || !errOK || !errCodeOK || !memIDOK || !sharedDBOK || !okFieldOK || !storedFieldOK {
+	if !statusOK || !errOK || !errCodeOK || !memIDOK || !sharedDBOK || !bankOK || !okFieldOK || !storedFieldOK {
+		return unknown
+	}
+	if unifyToDefault && hasBank && bankStr != "default" {
 		return unknown
 	}
 
