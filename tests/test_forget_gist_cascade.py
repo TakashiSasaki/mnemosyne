@@ -106,3 +106,77 @@ def test_gist_delete_failure_rolls_back_the_entire_forget_cascade(tmp_path: Path
     assert beam.conn.execute(
         "SELECT COUNT(*) FROM working_memory WHERE id = ?", (memory_id,)
     ).fetchone()[0] == 1
+
+
+def _edges(beam: BeamMemory) -> set[tuple[str, str, str]]:
+    return {
+        tuple(row)
+        for row in beam.conn.execute("SELECT source, target, edge_type FROM graph_edges")
+    }
+
+
+def _seed_edges(beam: BeamMemory, memory_id: str) -> tuple[set, set]:
+    related = {
+        (memory_id, "other-node", "cascade_src"),
+        ("other-node", memory_id, "cascade_tgt"),
+        (f"gist_{memory_id}", "other-node", "cascade_gist_src"),
+        ("other-node", f"gist_{memory_id}", "cascade_gist_tgt"),
+    }
+    unrelated = {
+        ("node-a", "node-b", "cascade_unrelated"),
+        (f"{memory_id}-suffix", "node-b", "cascade_lookalike"),
+    }
+    beam.conn.executemany(
+        "INSERT INTO graph_edges (source, target, edge_type) VALUES (?, ?, ?)",
+        related | unrelated,
+    )
+    beam.conn.commit()
+    return related, unrelated
+
+
+def test_batch_forget_working_deletes_only_related_graph_edges(tmp_path: Path):
+    beam = _beam(tmp_path)
+    memory_id = beam.remember("graph edge cascade target")
+    related, unrelated = _seed_edges(beam, memory_id)
+    before = _edges(beam)
+    assert related <= before and unrelated <= before
+
+    result = apply_beam_batch(
+        beam,
+        validate_batch_operations([{"action": "forget", "memory_id": memory_id}]),
+    )
+
+    assert result["status"] == "ok"
+    after = _edges(beam)
+    assert unrelated <= after
+    assert after == before - related
+    assert beam.conn.execute(
+        "SELECT COUNT(*) FROM working_memory WHERE id = ?", (memory_id,)
+    ).fetchone()[0] == 0
+
+
+def test_batch_graph_edge_cleanup_rolls_back_when_later_operation_fails(tmp_path: Path):
+    beam = _beam(tmp_path)
+    memory_id = beam.remember("graph edge rollback target")
+    _seed_edges(beam, memory_id)
+    edges_before = _edges(beam)
+
+    result = apply_beam_batch(
+        beam,
+        validate_batch_operations([
+            {"action": "forget", "memory_id": memory_id},
+            {"action": "forget", "memory_id": "missing-memory-id"},
+        ]),
+    )
+
+    assert result == {
+        "status": "error",
+        "error": "batch_failed",
+        "failed_index": 1,
+        "action": "forget",
+    }
+    assert _edges(beam) == edges_before
+    assert beam.conn.execute(
+        "SELECT COUNT(*) FROM working_memory WHERE id = ?", (memory_id,)
+    ).fetchone()[0] == 1
+    assert beam.conn.in_transaction is False

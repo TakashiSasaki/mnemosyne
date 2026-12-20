@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import sqlite3
 from dataclasses import dataclass
 from typing import Any, Callable
 
@@ -107,6 +108,28 @@ def _safe_batch_context(index: Any, action: Any) -> tuple[int | None, str | None
     return safe_index, safe_action
 
 
+_BATCH_OPERATION_REASONS = frozenset({"memory_not_found", "write_policy_rejected"})
+_SQLITE_FAILURE_REASONS = (
+    (sqlite3.IntegrityError, "sqlite_integrity"),
+    (sqlite3.OperationalError, "sqlite_operational"),
+    (sqlite3.DatabaseError, "sqlite_database"),
+)
+
+
+def _batch_failure_reason(exc: BaseException) -> str:
+    """Map a batch failure to a fixed, bounded log reason."""
+    exc_type = type(exc)
+    if exc_type is BatchOperationError:
+        args = exc.args
+        if len(args) == 1 and type(args[0]) is str and args[0] in _BATCH_OPERATION_REASONS:
+            return args[0]
+        return "internal_error"
+    for expected_type, reason in _SQLITE_FAILURE_REASONS:
+        if exc_type is expected_type:
+            return reason
+    return "internal_error"
+
+
 def batch_validation_error_payload(exc: BatchValidationError) -> dict[str, Any]:
     failed_index, action = _safe_batch_context(exc.failed_index, exc.action)
     payload: dict[str, Any] = {
@@ -147,7 +170,8 @@ def apply_beam_batch(
                     audit_events=audit_events,
                     extract_defaults_global=extract_defaults_global,
                 ))
-    except Exception:
+    except Exception as exc:
+        reason = _batch_failure_reason(exc)
         if isinstance(current, dict):
             index = dict.get(current, "index")
             current_action = dict.get(current, "action")
@@ -155,9 +179,10 @@ def apply_beam_batch(
             index = current_action = None
         failed_index, action = _safe_batch_context(index, current_action)
         logger.error(
-            "mnemosyne_batch failed at index=%s action=%s",
+            "mnemosyne_batch failed at index=%s action=%s reason=%s",
             failed_index,
             action,
+            reason,
         )
         return {
             "status": "error",
