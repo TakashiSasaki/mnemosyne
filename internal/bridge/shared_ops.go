@@ -416,9 +416,6 @@ func (b *Bridge) callSharedGet(ctx context.Context, req *mcp.CallToolRequest) (*
 			Arguments: json.RawMessage(getArgs),
 			Meta:      legacyMeta(req.Params.Meta),
 		})
-		if tracker := callTrackerFromContext(ctx); tracker != nil {
-			tracker.setPrimaryBytes(len(rawResp))
-		}
 		tracker.setPrimaryBytes(len(rawResp))
 		if callErr != nil {
 			oc := "rpc_error"
@@ -1325,11 +1322,6 @@ func decodeVerifiedToolPayloadWithStruct(res *mcp.CallToolResult) (map[string]an
 		}
 	}
 	return payload, structPayload, true
-}
-
-func decodeVerifiedToolPayload(res *mcp.CallToolResult) (map[string]any, bool) {
-	payload, _, ok := decodeVerifiedToolPayloadWithStruct(res)
-	return payload, ok
 }
 
 func validateSharedWriteResult(res *mcp.CallToolResult, unifyToDefault bool) sharedWriteValidation {
