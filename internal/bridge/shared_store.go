@@ -653,26 +653,94 @@ func (s *sharedStore) recordKeyUpsert(ctx context.Context, prev *sharedKeySlot, 
 	return tx.Commit()
 }
 
-func (s *sharedStore) retireByMemoryID(ctx context.Context, memoryID string) {
-	if s == nil || s.keysDB == nil || strings.TrimSpace(memoryID) == "" {
-		return
+func (s *sharedStore) indexedMemoryIDs(ctx context.Context, memoryIDs []string) (map[string]bool, error) {
+	out := map[string]bool{}
+	if s == nil || s.keysDB == nil || len(memoryIDs) == 0 {
+		return out, nil
+	}
+	seen := map[string]bool{}
+	unique := make([]any, 0, len(memoryIDs))
+	placeholders := make([]string, 0, len(memoryIDs))
+	for _, raw := range memoryIDs {
+		id := strings.TrimSpace(raw)
+		if id == "" || seen[id] {
+			continue
+		}
+		seen[id] = true
+		unique = append(unique, id)
+		placeholders = append(placeholders, "?")
+	}
+	if len(unique) == 0 {
+		return out, nil
+	}
+	rows, err := s.keysDB.QueryContext(ctx,
+		`SELECT DISTINCT current_memory_id FROM shared_key_slots WHERE current_memory_id IN (`+strings.Join(placeholders, ",")+`)`,
+		unique...,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var id string
+		if scanErr := rows.Scan(&id); scanErr != nil {
+			return nil, scanErr
+		}
+		out[id] = true
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+// retireSlotsByMemoryID atomically marks active history rows for matching slots
+// superseded and removes those slots without deleting history.
+func (s *sharedStore) retireSlotsByMemoryID(ctx context.Context, memoryID string) (int, error) {
+	memoryID = strings.TrimSpace(memoryID)
+	if s == nil || s.keysDB == nil || memoryID == "" {
+		return 0, nil
 	}
 	now := time.Now().UTC().Format(time.RFC3339)
 	tx, err := s.keysDB.BeginTx(ctx, nil)
 	if err != nil {
-		return
+		return 0, err
 	}
 	defer func() { _ = tx.Rollback() }()
-	_, _ = tx.ExecContext(ctx, `
+
+	if _, err := tx.ExecContext(ctx, `
 		UPDATE shared_key_history
-		SET superseded_at = COALESCE(superseded_at, ?)
-		WHERE memory_id = ? AND superseded_at IS NULL
-	`, now, memoryID)
-	_, _ = tx.ExecContext(ctx, `DELETE FROM shared_key_slots WHERE current_memory_id = ?`, memoryID)
-	_ = tx.Commit()
+		SET superseded_at = ?
+		WHERE superseded_at IS NULL
+		  AND (key, version) IN (
+			SELECT key, version FROM shared_key_slots WHERE current_memory_id = ?
+		  )
+	`, now, memoryID); err != nil {
+		return 0, err
+	}
+	res, err := tx.ExecContext(ctx, `DELETE FROM shared_key_slots WHERE current_memory_id = ?`, memoryID)
+	if err != nil {
+		return 0, err
+	}
+	aff, err := res.RowsAffected()
+	if err != nil {
+		return 0, err
+	}
+	if err := tx.Commit(); err != nil {
+		return 0, err
+	}
+	return int(aff), nil
+}
+
+func (s *sharedStore) retireByMemoryID(ctx context.Context, memoryID string) {
+	_, _ = s.retireSlotsByMemoryID(ctx, memoryID)
 }
 
 func (s *sharedStore) loadKeyHistory(ctx context.Context, key string) ([]map[string]any, error) {
+	return s.loadKeyHistoryWithRedaction(ctx, key, false)
+}
+
+func (s *sharedStore) loadKeyHistoryWithRedaction(ctx context.Context, key string, redactForgotten bool) ([]map[string]any, error) {
 	if s.keysDB == nil {
 		return nil, nil
 	}
@@ -705,14 +773,18 @@ func (s *sharedStore) loadKeyHistory(ctx context.Context, key string) ([]map[str
 			"version":    h.Version,
 			"memory_id":  h.MemoryID,
 			"kind":       h.Kind,
-			"content":    h.Content,
-			"body":       h.Body,
 			"importance": h.Importance,
 			"veracity":   h.Veracity,
-			"metadata":   h.MetadataJSON,
 			"written_by": h.WrittenBy,
 			"created_at": h.CreatedAt,
 			"active":     !supAt.Valid,
+		}
+		if redactForgotten && supAt.Valid && !supVer.Valid && !supMem.Valid {
+			entry["forgotten"] = true
+		} else {
+			entry["content"] = h.Content
+			entry["body"] = h.Body
+			entry["metadata"] = h.MetadataJSON
 		}
 		if supAt.Valid {
 			entry["superseded_at"] = supAt.String

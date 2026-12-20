@@ -806,7 +806,7 @@ func postprocessToolCall(ctx context.Context, b *Bridge, toolName string, rawArg
 			payload["previous_content_truncated"] = prevLen >= validatePreviousPreviewCap
 			modified = true
 		}
-		if b != nil && b.sharedStore != nil && payload["store"] == "surface" {
+		if b != nil && !b.unifySharedToDefault && b.sharedStore != nil && payload["store"] == "surface" {
 			act, _ := payload["status"].(string)
 			memID, _ := payload["memory_id"].(string)
 			if memID != "" && (act == "validation_delete" || act == "validation_invalidate") {

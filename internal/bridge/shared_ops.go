@@ -643,6 +643,41 @@ func (b *Bridge) callUpstreamSharedForget(ctx context.Context, memoryID string) 
 	})
 }
 
+func (b *Bridge) invokeBackendToolRaw(ctx context.Context, targetTool string, processedArgs json.RawMessage, meta mcp.Meta, outcome *string, responseBytes *int) (*mcp.CallToolResult, *mcp.CallToolResult, error) {
+	raw, err := b.backend.call(ctx, "tools/call", targetTool, &mcp.CallToolParams{
+		Name: targetTool, Arguments: processedArgs, Meta: legacyMeta(meta),
+	})
+	*responseBytes = len(raw)
+	if err != nil {
+		res, hErr := b.handleBackendCallError(ctx, err, outcome)
+		return nil, res, hErr
+	}
+	result, err := b.decodeToolResult(targetTool, raw)
+	if err != nil {
+		return nil, nil, err
+	}
+	return result, nil, nil
+}
+
+func (b *Bridge) callBackendToolRaw(ctx context.Context, targetTool string, rawArgs json.RawMessage, callerAgent string, meta mcp.Meta, outcome *string, responseBytes *int) (*mcp.CallToolResult, json.RawMessage, preprocessState, *mcp.CallToolResult, error) {
+	processedArgs, preState, shortCircuitResult := preprocessToolCall(targetTool, rawArgs, callerAgent, b.limits())
+	if shortCircuitResult != nil {
+		*outcome = "rejected_precheck"
+		return nil, processedArgs, preState, shortCircuitResult, nil
+	}
+	result, earlyRes, err := b.invokeBackendToolRaw(ctx, targetTool, processedArgs, meta, outcome, responseBytes)
+	return result, processedArgs, preState, earlyRes, err
+}
+
+func (b *Bridge) finalizeBackendToolResult(ctx context.Context, targetTool string, processedArgs json.RawMessage, preState preprocessState, result *mcp.CallToolResult, outcome *string) *mcp.CallToolResult {
+	postprocessToolCall(ctx, b, targetTool, processedArgs, preState, result)
+	*outcome = "ok"
+	if result.IsError {
+		*outcome = "tool_error"
+	}
+	return result
+}
+
 func (b *Bridge) callUnifiedSharedForward(ctx context.Context, req *mcp.CallToolRequest, targetTool, callerAgent string, outcome *string, responseBytes *int) (*mcp.CallToolResult, error) {
 	args, ok := decodeArgsObject(req.Params.Arguments)
 	if !ok {
@@ -652,44 +687,11 @@ func (b *Bridge) callUnifiedSharedForward(ctx context.Context, req *mcp.CallTool
 	args["bank"] = "default"
 	rawArgs, _ := json.Marshal(args)
 
-	processedArgs, preState, shortCircuitResult := preprocessToolCall(targetTool, rawArgs, callerAgent, b.limits())
-	if shortCircuitResult != nil {
-		*outcome = "rejected_precheck"
-		return shortCircuitResult, nil
+	result, processedArgs, preState, earlyRes, err := b.callBackendToolRaw(ctx, targetTool, rawArgs, callerAgent, req.Params.Meta, outcome, responseBytes)
+	if earlyRes != nil || err != nil {
+		return earlyRes, err
 	}
-	raw, err := b.backend.call(ctx, "tools/call", targetTool, &mcp.CallToolParams{
-		Name: targetTool, Arguments: processedArgs, Meta: legacyMeta(req.Params.Meta),
-	})
-	*responseBytes = len(raw)
-	if err != nil {
-		return b.handleBackendCallError(ctx, err, outcome)
-	}
-	result, err := b.decodeToolResult(targetTool, raw)
-	if err != nil {
-		return nil, err
-	}
-	postprocessToolCall(ctx, b, targetTool, processedArgs, preState, result)
-	*outcome = "ok"
-	if result.IsError {
-		*outcome = "tool_error"
-	}
-	return result, nil
-}
-
-func (b *Bridge) callUnifiedSharedForget(ctx context.Context, req *mcp.CallToolRequest, callerAgent string, outcome *string, responseBytes *int) (*mcp.CallToolResult, error) {
-	args, ok := decodeArgsObject(req.Params.Arguments)
-	if !ok {
-		*outcome = "rejected_precheck"
-		return structuredRejectionResult("mnemosyne_shared_forget", "error", "INVALID_JSON", "", "arguments must be a valid JSON object", false, nil), nil
-	}
-	memID, _, _ := parseStrictStringArg(args, "memory_id")
-	memID = strings.TrimSpace(memID)
-
-	res, err := b.callUnifiedSharedForward(ctx, req, "mnemosyne_forget", callerAgent, outcome, responseBytes)
-	if err == nil && res != nil && !res.IsError && memID != "" && b.sharedStore != nil {
-		b.sharedStore.retireByMemoryID(ctx, memID)
-	}
-	return res, err
+	return b.finalizeBackendToolResult(ctx, targetTool, processedArgs, preState, result, outcome), nil
 }
 
 // executeSharedRemember handles mnemosyne_shared_remember with full Priority 2 validation
@@ -1285,29 +1287,36 @@ func strictJSONBool(m map[string]any, key string) (val, present, ok bool) {
 	return b, true, isBool
 }
 
-func decodeVerifiedToolPayload(res *mcp.CallToolResult) (map[string]any, bool) {
+func decodeVerifiedToolPayloadWithStruct(res *mcp.CallToolResult) (map[string]any, map[string]any, bool) {
 	if res == nil || len(res.Content) != 1 {
-		return nil, false
+		return nil, nil, false
 	}
 	tc, ok := res.Content[0].(*mcp.TextContent)
 	if !ok {
-		return nil, false
+		return nil, nil, false
 	}
 	payload, ok := decodeSingleJSONObjectBytes([]byte(tc.Text))
 	if !ok {
-		return nil, false
+		return nil, nil, false
 	}
+	var structPayload map[string]any
 	if res.StructuredContent != nil {
 		rawStruct, isRaw := res.StructuredContent.(json.RawMessage)
 		if !isRaw {
-			return nil, false
+			return nil, nil, false
 		}
-		structPayload, structOK := decodeSingleJSONObjectBytes(rawStruct)
+		var structOK bool
+		structPayload, structOK = decodeSingleJSONObjectBytes(rawStruct)
 		if !structOK || !structuredContentConsistent(payload, structPayload) {
-			return nil, false
+			return nil, nil, false
 		}
 	}
-	return payload, true
+	return payload, structPayload, true
+}
+
+func decodeVerifiedToolPayload(res *mcp.CallToolResult) (map[string]any, bool) {
+	payload, _, ok := decodeVerifiedToolPayloadWithStruct(res)
+	return payload, ok
 }
 
 func validateSharedWriteResult(res *mcp.CallToolResult, unifyToDefault bool) sharedWriteValidation {
@@ -1727,11 +1736,6 @@ func (b *Bridge) callUnifiedGetByKey(ctx context.Context, toolName, key string, 
 			"unified_to_default": true,
 			"key":                key,
 		}
-		if includeHistory {
-			if hist, hErr := b.sharedStore.loadKeyHistory(ctx, key); hErr == nil && len(hist) > 0 {
-				resp["history"] = hist
-			}
-		}
 		return jsonToolResult(resp, false), "ok", nil
 	}
 
@@ -1782,7 +1786,7 @@ func (b *Bridge) callUnifiedGetByKey(ctx context.Context, toolName, key string, 
 			"memory":             formatVerifiedUnifiedMemoryMap(slot, v),
 		}
 		if includeHistory {
-			if hist, hErr := b.sharedStore.loadKeyHistory(ctx, key); hErr == nil {
+			if hist, hErr := b.sharedStore.loadKeyHistoryWithRedaction(ctx, key, true); hErr == nil {
 				resp["history"] = hist
 			}
 		}

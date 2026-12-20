@@ -411,6 +411,10 @@ func (b *Bridge) callTool(ctx context.Context, req *mcp.CallToolRequest) (*mcp.C
 			return b.callUnifiedSharedForget(ctx, req, callerAgent, &outcome, &responseBytes)
 		case "mnemosyne_shared_stats":
 			return b.callUnifiedSharedForward(ctx, req, "mnemosyne_stats", callerAgent, &outcome, &responseBytes)
+		case "mnemosyne_forget", "mnemosyne_validate", "mnemosyne_batch":
+			if handledRes, handled, hErr := b.interceptUnifiedDeleteSync(ctx, req, callerAgent, &outcome, &responseBytes); handled {
+				return handledRes, hErr
+			}
 		}
 	}
 	if req.Params.Name == "mnemosyne_get" {
