@@ -20,11 +20,123 @@ import (
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
+const fullGetV1MetaKey = "mnemosyne.local/fullGetV1"
+
 type callRefKey struct{}
+type lockWaitMSKey struct{}
+type callTrackerKey struct{}
+
+type callTracker struct {
+	callRef               string
+	lockWaitMS            int64
+	outcome               string
+	primaryBytes          int
+	backendCalls          int
+	backendTotalBytes     int
+	backendErrors         int
+	fallbackCalls         int
+	identifierRescueCalls int
+	fullRequested         int
+	fullFetched           int
+	fullNotFound          int
+	fullFailed            int
+	fullPartials          int
+	fullGetV1Hits         int
+}
+
+func newCallRef() string {
+	var nonce [16]byte
+	_, _ = rand.Read(nonce[:])
+	return hex.EncodeToString(nonce[:])
+}
 
 func callReference(ctx context.Context) string {
+	if t := callTrackerFromContext(ctx); t != nil && t.callRef != "" {
+		return t.callRef
+	}
 	ref, _ := ctx.Value(callRefKey{}).(string)
 	return ref
+}
+
+func lockWaitMSFromContext(ctx context.Context) int64 {
+	v, _ := ctx.Value(lockWaitMSKey{}).(int64)
+	return v
+}
+
+func callTrackerFromContext(ctx context.Context) *callTracker {
+	t, _ := ctx.Value(callTrackerKey{}).(*callTracker)
+	return t
+}
+
+func (t *callTracker) recordBackendCall(bytes int, err error) {
+	if t == nil {
+		return
+	}
+	t.backendCalls++
+	if err != nil {
+		t.backendErrors++
+		return
+	}
+	t.backendTotalBytes += bytes
+}
+
+func (t *callTracker) setPrimaryBytes(bytes int) {
+	if t != nil && t.primaryBytes == 0 && bytes > 0 {
+		t.primaryBytes = bytes
+	}
+}
+
+func (b *Bridge) beginToolCall(ctx context.Context, toolName string) (*callTracker, context.Context, func()) {
+	ref := callReference(ctx)
+	if ref == "" {
+		ref = newCallRef()
+	}
+	tracker := &callTracker{
+		callRef:    ref,
+		lockWaitMS: lockWaitMSFromContext(ctx),
+		outcome:    "rpc_error",
+	}
+	start := time.Now()
+	ctx = context.WithValue(ctx, callRefKey{}, ref)
+	ctx = context.WithValue(ctx, callTrackerKey{}, tracker)
+	finish := func() {
+		attrs := []any{
+			"tool", toolName,
+			"call_ref", tracker.callRef,
+			"duration_ms", time.Since(start).Milliseconds(),
+			"lock_wait_ms", tracker.lockWaitMS,
+			"outcome", tracker.outcome,
+			"backend_result_bytes", tracker.primaryBytes,
+			"backend_calls", tracker.backendCalls,
+			"backend_total_bytes", tracker.backendTotalBytes,
+			"backend_errors", tracker.backendErrors,
+		}
+		if tracker.fallbackCalls > 0 {
+			attrs = append(attrs, "fallback_calls", tracker.fallbackCalls)
+		}
+		if tracker.identifierRescueCalls > 0 {
+			attrs = append(attrs, "identifier_rescue_calls", tracker.identifierRescueCalls)
+		}
+		if toolName == "mnemosyne_recall_full" || tracker.fullRequested > 0 {
+			attrs = append(attrs,
+				"full_requested", tracker.fullRequested,
+				"full_fetched", tracker.fullFetched,
+				"full_not_found", tracker.fullNotFound,
+				"full_failed", tracker.fullFailed,
+				"full_partials", tracker.fullPartials,
+				"full_get_v1_hits", tracker.fullGetV1Hits,
+			)
+		}
+		b.logger.Info("MCP tool call completed", attrs...)
+	}
+	return tracker, ctx, finish
+}
+
+func rejectContinuations(req *mcp.CallToolRequest) error {
+	if req != nil && req.Params != nil && (len(req.Params.InputResponses) != 0 || req.Params.RequestState != "") {
+		return &jsonrpc.Error{Code: -32602, Message: "legacy backend does not support multi-round-trip continuations"}
+	}
+	return nil
 }
 
 // Config describes one backend and one shared application session.
@@ -334,7 +446,7 @@ func sdkWarnLogger(base *slog.Logger) *slog.Logger {
 func legacyMeta(meta mcp.Meta) mcp.Meta {
 	out := mcp.Meta{}
 	for key, value := range meta {
-		if !strings.HasPrefix(key, "io.modelcontextprotocol/") && key != "progressToken" {
+		if !strings.HasPrefix(key, "io.modelcontextprotocol/") && key != "progressToken" && key != fullGetV1MetaKey {
 			out[key] = value
 		}
 	}
@@ -377,42 +489,36 @@ func (b *Bridge) warnIfNonDefaultBank(toolName string, rawArgs json.RawMessage, 
 }
 
 func (b *Bridge) callTool(ctx context.Context, req *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
-	var nonce [16]byte
-	rand.Read(nonce[:])
-	ref := hex.EncodeToString(nonce[:])
-	start := time.Now()
-	outcome := "rpc_error"
-	responseBytes := 0
-	defer func() {
-		b.logger.Info("MCP tool call completed", "tool", req.Params.Name, "call_ref", ref,
-			"duration_ms", time.Since(start).Milliseconds(), "outcome", outcome, "backend_result_bytes", responseBytes)
-	}()
-	if len(req.Params.InputResponses) != 0 || req.Params.RequestState != "" {
-		return nil, &jsonrpc.Error{Code: -32602, Message: "legacy backend does not support multi-round-trip continuations"}
+	tracker, ctx, finish := b.beginToolCall(ctx, req.Params.Name)
+	defer finish()
+	if err := rejectContinuations(req); err != nil {
+		return nil, err
 	}
 	ctx, cancel := context.WithTimeout(ctx, b.timeout)
 	defer cancel()
-	ctx = context.WithValue(ctx, callRefKey{}, ref)
+	return b.executeToolCall(ctx, req, tracker)
+}
 
+func (b *Bridge) executeToolCall(ctx context.Context, req *mcp.CallToolRequest, tracker *callTracker) (*mcp.CallToolResult, error) {
 	callerAgent := clientAgentFromMeta(req.Params.Meta, b.defaultAuthor)
-	b.warnIfNonDefaultBank(req.Params.Name, req.Params.Arguments, callerAgent, ref)
+	b.warnIfNonDefaultBank(req.Params.Name, req.Params.Arguments, callerAgent, tracker.callRef)
 	if req.Params.Name == "mnemosyne_shared_remember" {
-		res, oc, shErr := b.executeSharedRemember(ctx, req, callerAgent, &responseBytes)
+		res, oc, shErr := b.executeSharedRemember(ctx, req, callerAgent, &tracker.primaryBytes)
 		if oc != "" {
-			outcome = oc
+			tracker.outcome = oc
 		}
 		return res, shErr
 	}
 	if b.unifySharedToDefault {
 		switch req.Params.Name {
 		case "mnemosyne_shared_recall":
-			return b.callUnifiedSharedForward(ctx, req, "mnemosyne_recall", callerAgent, &outcome, &responseBytes)
+			return b.callUnifiedSharedForward(ctx, req, "mnemosyne_recall", callerAgent, &tracker.outcome, &tracker.primaryBytes)
 		case "mnemosyne_shared_forget":
-			return b.callUnifiedSharedForget(ctx, req, callerAgent, &outcome, &responseBytes)
+			return b.callUnifiedSharedForget(ctx, req, callerAgent, &tracker.outcome, &tracker.primaryBytes)
 		case "mnemosyne_shared_stats":
-			return b.callUnifiedSharedForward(ctx, req, "mnemosyne_stats", callerAgent, &outcome, &responseBytes)
+			return b.callUnifiedSharedForward(ctx, req, "mnemosyne_stats", callerAgent, &tracker.outcome, &tracker.primaryBytes)
 		case "mnemosyne_forget", "mnemosyne_validate", "mnemosyne_batch":
-			if handledRes, handled, hErr := b.interceptUnifiedDeleteSync(ctx, req, callerAgent, &outcome, &responseBytes); handled {
+			if handledRes, handled, hErr := b.interceptUnifiedDeleteSync(ctx, req, callerAgent, &tracker.outcome, &tracker.primaryBytes); handled {
 				return handledRes, hErr
 			}
 		}
@@ -421,13 +527,13 @@ func (b *Bridge) callTool(ctx context.Context, req *mcp.CallToolRequest) (*mcp.C
 		if intercepted, oc, handled, intErr := b.interceptGetIfShared(ctx, req); handled {
 			switch {
 			case oc != "":
-				outcome = oc
+				tracker.outcome = oc
 			case intErr != nil:
-				outcome = "rpc_error"
+				tracker.outcome = "rpc_error"
 			case intercepted != nil && intercepted.IsError:
-				outcome = "tool_error"
+				tracker.outcome = "tool_error"
 			default:
-				outcome = "ok"
+				tracker.outcome = "ok"
 			}
 			return intercepted, intErr
 		}
@@ -435,16 +541,16 @@ func (b *Bridge) callTool(ctx context.Context, req *mcp.CallToolRequest) (*mcp.C
 
 	processedArgs, preState, shortCircuitResult := preprocessToolCall(req.Params.Name, req.Params.Arguments, callerAgent, b.limits())
 	if shortCircuitResult != nil {
-		outcome = "rejected_precheck"
+		tracker.outcome = "rejected_precheck"
 		return shortCircuitResult, nil
 	}
 
 	raw, err := b.backend.call(ctx, "tools/call", req.Params.Name, &mcp.CallToolParams{
 		Name: req.Params.Name, Arguments: processedArgs, Meta: legacyMeta(req.Params.Meta),
 	})
-	responseBytes = len(raw)
+	tracker.primaryBytes = len(raw)
 	if err != nil {
-		return b.handleBackendCallError(ctx, err, &outcome)
+		return b.handleBackendCallError(ctx, err, &tracker.outcome)
 	}
 	result, err := b.decodeToolResult(req.Params.Name, raw)
 	if err != nil {
@@ -453,9 +559,9 @@ func (b *Bridge) callTool(ctx context.Context, req *mcp.CallToolRequest) (*mcp.C
 
 	postprocessToolCall(ctx, b, req.Params.Name, processedArgs, preState, result)
 
-	outcome = "ok"
+	tracker.outcome = "ok"
 	if result.IsError {
-		outcome = "tool_error"
+		tracker.outcome = "tool_error"
 	}
 	return result, nil
 }

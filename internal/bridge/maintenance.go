@@ -12,6 +12,17 @@ import (
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
+func lockFailureClass(err error) string {
+	switch {
+	case errors.Is(err, context.DeadlineExceeded):
+		return "timeout"
+	case errors.Is(err, context.Canceled):
+		return "canceled"
+	default:
+		return "lock_error"
+	}
+}
+
 // Each tool holds one shared lock even if it works across both SQLite stores.
 // The snapshot command takes an exclusive lock before acquiring SQLite locks.
 func maintenanceGate(path string, timeout time.Duration, logger *slog.Logger) mcp.Middleware {
@@ -20,14 +31,26 @@ func maintenanceGate(path string, timeout time.Duration, logger *slog.Logger) mc
 			if method != "tools/call" {
 				return next(ctx, method, req)
 			}
+			ref := callReference(ctx)
+			if ref == "" {
+				ref = newCallRef()
+				ctx = context.WithValue(ctx, callRefKey{}, ref)
+			}
+			lockStart := time.Now()
 			wait, cancel := context.WithTimeout(ctx, timeout)
 			defer cancel()
 			lock, err := lockForTool(wait, path)
+			lockWaitMS := time.Since(lockStart).Milliseconds()
 			if err != nil {
-				logger.Error("tool maintenance lock failed", "error", err)
-				return nil, fmt.Errorf("acquire database maintenance lock: %w", err)
+				class := lockFailureClass(err)
+				logger.Error("tool maintenance lock failed",
+					"call_ref", ref,
+					"lock_wait_ms", lockWaitMS,
+					"class", class)
+				return nil, fmt.Errorf("acquire database maintenance lock: %s", class)
 			}
 			defer lock.Close()
+			ctx = context.WithValue(ctx, lockWaitMSKey{}, lockWaitMS)
 			return next(ctx, method, req)
 		}
 	}

@@ -379,23 +379,24 @@ func decodeArgsObject(raw json.RawMessage) (map[string]any, bool) {
 
 // callSharedGet handles mnemosyne_shared_get (Priority 1 & Priority 3).
 func (b *Bridge) callSharedGet(ctx context.Context, req *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
-	start := time.Now()
-	outcome := "ok"
-	defer func() {
-		b.logger.Info("MCP tool call completed", "tool", "mnemosyne_shared_get",
-			"duration_ms", time.Since(start).Milliseconds(), "outcome", outcome, "backend_result_bytes", 0)
-	}()
+	tracker, ctx, finish := b.beginToolCall(ctx, "mnemosyne_shared_get")
+	defer finish()
+	if err := rejectContinuations(req); err != nil {
+		return nil, err
+	}
+	ctx, cancel := context.WithTimeout(ctx, b.timeout)
+	defer cancel()
 
 	args, ok := decodeArgsObject(req.Params.Arguments)
 	if !ok {
-		outcome = "rejected_precheck"
+		tracker.outcome = "rejected_precheck"
 		return structuredRejectionResult("mnemosyne_shared_get", "error", "INVALID_JSON", "", "arguments must be a valid JSON object", false, nil), nil
 	}
 
 	memID, _, memIDOK := parseStrictStringArg(args, "memory_id")
 	keyVal, _, keyOK := parseStrictStringArg(args, "key")
 	if !memIDOK || !keyOK {
-		outcome = "rejected_precheck"
+		tracker.outcome = "rejected_precheck"
 		return structuredRejectionResult("mnemosyne_shared_get", "error", "INVALID_ARGUMENT", "memory_id", "memory_id and key must be strings", false, nil), nil
 	}
 	memID = strings.TrimSpace(memID)
@@ -403,7 +404,7 @@ func (b *Bridge) callSharedGet(ctx context.Context, req *mcp.CallToolRequest) (*
 	includeHistory, _ := args["include_history"].(bool)
 
 	if memID == "" && keyVal == "" {
-		outcome = "rejected_precheck"
+		tracker.outcome = "rejected_precheck"
 		return structuredRejectionResult("mnemosyne_shared_get", "error", "INVALID_ARGUMENT", "memory_id",
 			"either memory_id (e.g. 'sf_...') or key is required", false, nil), nil
 	}
@@ -415,31 +416,36 @@ func (b *Bridge) callSharedGet(ctx context.Context, req *mcp.CallToolRequest) (*
 			Arguments: json.RawMessage(getArgs),
 			Meta:      legacyMeta(req.Params.Meta),
 		})
+		tracker.setPrimaryBytes(len(rawResp))
 		if callErr != nil {
 			oc := "rpc_error"
 			res, hErr := b.handleBackendCallError(ctx, callErr, &oc)
-			outcome = oc
+			tracker.outcome = oc
 			return res, hErr
 		}
 		res, decErr := b.decodeToolResult("mnemosyne_get", rawResp)
 		if decErr != nil {
-			outcome = "rpc_error"
+			tracker.outcome = "rpc_error"
 			return nil, decErr
 		}
 		if res.IsError {
-			outcome = "tool_error"
+			tracker.outcome = "tool_error"
+		} else {
+			tracker.outcome = "ok"
 		}
 		return res, nil
 	}
 
 	if b.unifySharedToDefault && keyVal != "" {
 		res, oc, err := b.callUnifiedGetByKey(ctx, "mnemosyne_shared_get", keyVal, includeHistory, req.Params.Meta)
-		outcome = oc
+		if oc != "" {
+			tracker.outcome = oc
+		}
 		return res, err
 	}
 
 	if b.sharedStore == nil {
-		outcome = "tool_error"
+		tracker.outcome = "tool_error"
 		return structuredRejectionResult("mnemosyne_shared_get", "error", "SHARED_STORE_UNAVAILABLE", "",
 			"shared surface store is not configured", false, nil), nil
 	}
@@ -458,10 +464,11 @@ func (b *Bridge) callSharedGet(ctx context.Context, req *mcp.CallToolRequest) (*
 		payload, err = b.sharedStore.getByID(ctx, memID, includeHistory)
 	}
 	if err != nil {
-		outcome = "tool_error"
+		tracker.outcome = "tool_error"
 		return structuredRejectionResult("mnemosyne_shared_get", "error", "SHARED_READ_FAILED", "",
 			"failed to read shared surface store", false, nil), nil
 	}
+	tracker.outcome = "ok"
 	return jsonToolResult(payload, false), nil
 }
 
@@ -1601,6 +1608,9 @@ func (b *Bridge) verifyUnifiedDefaultSlot(ctx context.Context, toolName, key str
 		Arguments: json.RawMessage(getArgs),
 		Meta:      legacyMeta(meta),
 	})
+	if tracker := callTrackerFromContext(ctx); tracker != nil {
+		tracker.setPrimaryBytes(len(rawResp))
+	}
 	if callErr != nil {
 		oc := "rpc_error"
 		res, hErr := b.handleBackendCallError(ctx, callErr, &oc)

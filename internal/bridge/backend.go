@@ -164,6 +164,9 @@ func (b *managedBackend) call(ctx context.Context, method, name string, params a
 	defer b.release(lease)
 	start := time.Now()
 	raw, err := lease.client.call(ctx, method, params)
+	if tracker := callTrackerFromContext(ctx); tracker != nil {
+		tracker.recordBackendCall(len(raw), err)
+	}
 	if err == nil {
 		b.success(lease)
 		return raw, nil

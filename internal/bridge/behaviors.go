@@ -1252,6 +1252,9 @@ func runTokenDecompositionFallback(ctx context.Context, b *Bridge, toolName stri
 		if err != nil {
 			continue
 		}
+		if tracker := callTrackerFromContext(ctx); tracker != nil {
+			tracker.fallbackCalls++
+		}
 		respRaw, err := b.backend.call(ctx, "tools/call", toolName, &mcp.CallToolParams{
 			Name: toolName, Arguments: json.RawMessage(subRaw),
 		})
@@ -1292,15 +1295,206 @@ func runTokenDecompositionFallback(ctx context.Context, b *Bridge, toolName stri
 	return merged, usedTokens
 }
 
+const (
+	maxFullGetBatch = 10
+	maxFullGetIDLen = 256
+)
+
+type fullGetTarget struct {
+	id   string
+	item map[string]any
+}
+
+func validFullGetID(id string) bool {
+	return id != "" && len(id) <= maxFullGetIDLen && utf8.RuneCountInString(id) <= maxFullGetIDLen
+}
+
+func applyFullGetRecord(item map[string]any, fullContent string, meta any, hasMeta bool) {
+	item["content"] = fullContent
+	item["content_length"] = utf8.RuneCountInString(fullContent)
+	item["truncated"] = false
+	item["full_content_fetched"] = true
+	delete(item, "full_retrieval_tool")
+	if hasMeta && item["metadata"] == nil {
+		item["metadata"] = meta
+	}
+}
+
+func markFullGetUnfetched(item map[string]any, anyTruncated *bool) {
+	item["full_content_fetched"] = false
+	if t, _ := item["truncated"].(bool); t {
+		*anyTruncated = true
+	}
+}
+
+func parseFullGetV1Meta(raw json.RawMessage) ([]any, bool) {
+	if len(raw) == 0 {
+		return nil, false
+	}
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &fields); err != nil {
+		return nil, false
+	}
+	rawMeta := fields["_meta"]
+	if len(rawMeta) == 0 {
+		return nil, false
+	}
+	var meta mcp.Meta
+	if err := decodeNumbers(rawMeta, &meta); err != nil {
+		return nil, false
+	}
+	entries, ok := meta[fullGetV1MetaKey].([]any)
+	return entries, ok
+}
+
+func applyPrimaryGetResult(b *Bridge, item map[string]any, expectedID string, getRaw json.RawMessage, getErr error, anyTruncated *bool) (string, bool) {
+	if getErr != nil {
+		markFullGetUnfetched(item, anyTruncated)
+		return "failed", false
+	}
+	getRes, decErr := b.decodeToolResult("mnemosyne_get", getRaw)
+	if decErr != nil || getRes == nil || getRes.IsError || len(getRes.Content) != 1 {
+		markFullGetUnfetched(item, anyTruncated)
+		return "failed", false
+	}
+	getTC, ok := getRes.Content[0].(*mcp.TextContent)
+	if !ok {
+		markFullGetUnfetched(item, anyTruncated)
+		return "failed", false
+	}
+	var getPayload map[string]any
+	if err := decodeNumbers(json.RawMessage(getTC.Text), &getPayload); err != nil {
+		markFullGetUnfetched(item, anyTruncated)
+		return "failed", false
+	}
+	if getRes.StructuredContent != nil {
+		if rawStruct, ok := getRes.StructuredContent.(json.RawMessage); ok && len(rawStruct) > 0 && string(rawStruct) != "null" {
+			var structMap map[string]any
+			if err := decodeNumbers(rawStruct, &structMap); err != nil || !structuredContentConsistent(getPayload, structMap) {
+				markFullGetUnfetched(item, anyTruncated)
+				return "failed", false
+			}
+		}
+	}
+	switch getPayload["status"] {
+	case "ok":
+		mem, ok := getPayload["memory"].(map[string]any)
+		if !ok {
+			markFullGetUnfetched(item, anyTruncated)
+			return "failed", false
+		}
+		if memID, hasID := mem["id"].(string); hasID && memID != expectedID {
+			markFullGetUnfetched(item, anyTruncated)
+			return "failed", false
+		}
+		fullContent, ok := mem["content"].(string)
+		if !ok {
+			markFullGetUnfetched(item, anyTruncated)
+			return "failed", false
+		}
+		meta, hasMeta := mem["metadata"]
+		applyFullGetRecord(item, fullContent, meta, hasMeta)
+		return "fetched", true
+	case "not_found":
+		if memID, hasID := getPayload["memory_id"].(string); hasID && memID != "" && memID != expectedID {
+			markFullGetUnfetched(item, anyTruncated)
+			return "failed", false
+		}
+		markFullGetUnfetched(item, anyTruncated)
+		return "not_found", true
+	default:
+		markFullGetUnfetched(item, anyTruncated)
+		return "failed", false
+	}
+}
+
+func recordFullGetOutcome(tracker *callTracker, status string) {
+	switch status {
+	case "fetched":
+		tracker.fullFetched++
+	case "not_found":
+		tracker.fullNotFound++
+	default:
+		tracker.fullFailed++
+	}
+}
+
+func (b *Bridge) fetchSingleFullGet(ctx context.Context, target fullGetTarget, bank string, tracker *callTracker, anyTruncated *bool) {
+	if ctx.Err() != nil {
+		markFullGetUnfetched(target.item, anyTruncated)
+		tracker.fullFailed++
+		return
+	}
+	getArgs, _ := json.Marshal(map[string]any{
+		"memory_id": target.id,
+		"bank":      bank,
+	})
+	getRaw, getErr := b.backend.call(ctx, "tools/call", "mnemosyne_get", &mcp.CallToolParams{
+		Name:      "mnemosyne_get",
+		Arguments: json.RawMessage(getArgs),
+	})
+	status, _ := applyPrimaryGetResult(b, target.item, target.id, getRaw, getErr, anyTruncated)
+	recordFullGetOutcome(tracker, status)
+}
+
+func applyFullGetV1Extras(extras []fullGetTarget, entries []any, tracker *callTracker, anyTruncated *bool) int {
+	if len(entries) > len(extras) {
+		return 0
+	}
+	served := 0
+	for i, rawEntry := range entries {
+		entry, ok := rawEntry.(map[string]any)
+		if !ok {
+			break
+		}
+		entryID, ok := entry["id"].(string)
+		if !ok || entryID != extras[i].id {
+			break
+		}
+		status, ok := entry["status"].(string)
+		if !ok {
+			break
+		}
+		switch status {
+		case "ok":
+			fullContent, ok := entry["content"].(string)
+			if !ok {
+				return served
+			}
+			meta, hasMeta := entry["metadata"]
+			applyFullGetRecord(extras[i].item, fullContent, meta, hasMeta)
+			tracker.fullFetched++
+			tracker.fullGetV1Hits++
+			served++
+		case "not_found":
+			markFullGetUnfetched(extras[i].item, anyTruncated)
+			tracker.fullNotFound++
+			tracker.fullGetV1Hits++
+			served++
+		default:
+			return served
+		}
+	}
+	return served
+}
+
 // callRecallFull implements the composite mnemosyne_recall_full tool (B3).
 func (b *Bridge) callRecallFull(ctx context.Context, req *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+	tracker, ctx, finish := b.beginToolCall(ctx, "mnemosyne_recall_full")
+	defer finish()
+	if err := rejectContinuations(req); err != nil {
+		return nil, err
+	}
+	ctx, cancel := context.WithTimeout(ctx, b.timeout)
+	defer cancel()
+
 	// Dispatch to mnemosyne_recall first (including B6 fallback and B9 re-ranking).
 	recallReq := *req
 	recallParams := *req.Params
 	recallParams.Name = "mnemosyne_recall"
 	recallReq.Params = &recallParams
 
-	res, err := b.callTool(ctx, &recallReq)
+	res, err := b.executeToolCall(ctx, &recallReq, tracker)
 	if err != nil || res == nil || res.IsError || len(res.Content) != 1 {
 		return res, err
 	}
@@ -1309,9 +1503,7 @@ func (b *Bridge) callRecallFull(ctx context.Context, req *mcp.CallToolRequest) (
 		return res, nil
 	}
 	var payload map[string]any
-	dec := json.NewDecoder(strings.NewReader(tc.Text))
-	dec.UseNumber()
-	if err := dec.Decode(&payload); err != nil {
+	if err := decodeNumbers(json.RawMessage(tc.Text), &payload); err != nil {
 		return res, nil
 	}
 
@@ -1320,11 +1512,7 @@ func (b *Bridge) callRecallFull(ctx context.Context, req *mcp.CallToolRequest) (
 		bank = "default"
 	}
 	results, _ := payload["results"].([]any)
-	anyTruncated := false
-
-	callCtx, cancel := context.WithTimeout(ctx, b.timeout)
-	defer cancel()
-
+	var targets []fullGetTarget
 	for _, rawItem := range results {
 		item, ok := rawItem.(map[string]any)
 		if !ok {
@@ -1334,47 +1522,65 @@ func (b *Bridge) callRecallFull(ctx context.Context, req *mcp.CallToolRequest) (
 		if id == "" {
 			continue
 		}
+		targets = append(targets, fullGetTarget{id: id, item: item})
+	}
+	tracker.fullRequested = len(targets)
+	anyTruncated := false
+
+	for idx := 0; idx < len(targets); {
+		if ctx.Err() != nil {
+			for j := idx; j < len(targets); j++ {
+				markFullGetUnfetched(targets[j].item, &anyTruncated)
+				tracker.fullFailed++
+			}
+			break
+		}
+		primary := targets[idx]
+		var extras []fullGetTarget
+		var extraIDs []string
+		if validFullGetID(primary.id) {
+			extraSeen := map[string]bool{primary.id: true}
+			for k := idx + 1; k < len(targets) && len(extras) < maxFullGetBatch-1; k++ {
+				eid := targets[k].id
+				if !validFullGetID(eid) || extraSeen[eid] {
+					break
+				}
+				extraSeen[eid] = true
+				extras = append(extras, targets[k])
+				extraIDs = append(extraIDs, eid)
+			}
+		}
+
 		getArgs, _ := json.Marshal(map[string]any{
-			"memory_id": id,
+			"memory_id": primary.id,
 			"bank":      bank,
 		})
-		getRaw, getErr := b.backend.call(callCtx, "tools/call", "mnemosyne_get", &mcp.CallToolParams{
+		params := &mcp.CallToolParams{
 			Name:      "mnemosyne_get",
 			Arguments: json.RawMessage(getArgs),
-		})
-		fetched := false
-		if getErr == nil {
-			if getRes, decErr := b.decodeToolResult("mnemosyne_get", getRaw); decErr == nil && !getRes.IsError && len(getRes.Content) == 1 {
-				if getTC, ok := getRes.Content[0].(*mcp.TextContent); ok {
-					var getPayload map[string]any
-					gDec := json.NewDecoder(strings.NewReader(getTC.Text))
-					gDec.UseNumber()
-					if gDec.Decode(&getPayload) == nil && getPayload["status"] == "ok" {
-						if mem, ok := getPayload["memory"].(map[string]any); ok {
-							if fullContent, ok := mem["content"].(string); ok {
-								item["content"] = fullContent
-								item["content_length"] = utf8.RuneCountInString(fullContent)
-								item["truncated"] = false
-								item["full_content_fetched"] = true
-								delete(item, "full_retrieval_tool")
-								if meta, hasMeta := mem["metadata"]; hasMeta && item["metadata"] == nil {
-									item["metadata"] = meta
-								}
-								fetched = true
-							}
-						}
-					}
-				}
+		}
+		if len(extraIDs) > 0 {
+			params.Meta = mcp.Meta{fullGetV1MetaKey: extraIDs}
+		}
+		getRaw, getErr := b.backend.call(ctx, "tools/call", "mnemosyne_get", params)
+		status, usable := applyPrimaryGetResult(b, primary.item, primary.id, getRaw, getErr, &anyTruncated)
+		recordFullGetOutcome(tracker, status)
+
+		served := 0
+		if usable && len(extras) > 0 {
+			if entries, ok := parseFullGetV1Meta(getRaw); ok {
+				served = applyFullGetV1Extras(extras, entries, tracker, &anyTruncated)
 			}
 		}
-		if !fetched {
-			item["full_content_fetched"] = false
-			if t, _ := item["truncated"].(bool); t {
-				anyTruncated = true
-			}
+		for _, rem := range extras[served:] {
+			b.fetchSingleFullGet(ctx, rem, bank, tracker, &anyTruncated)
 		}
+		idx += 1 + len(extras)
 	}
 
+	if tracker.fullRequested > 0 && tracker.fullFetched < tracker.fullRequested {
+		tracker.fullPartials = 1
+	}
 	payload["any_truncated"] = anyTruncated
 	payload["full_fetch"] = true
 	if encoded, err := json.Marshal(payload); err == nil {
@@ -1470,6 +1676,9 @@ func runExactIdentifierRescue(ctx context.Context, b *Bridge, toolName string, o
 	encoded, err := json.Marshal(rescueArgs)
 	if err != nil {
 		return nil
+	}
+	if tracker := callTrackerFromContext(ctx); tracker != nil {
+		tracker.identifierRescueCalls++
 	}
 	raw, err := b.backend.call(ctx, "tools/call", toolName, &mcp.CallToolParams{
 		Name:      toolName,
