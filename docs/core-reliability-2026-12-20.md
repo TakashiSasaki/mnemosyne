@@ -1,41 +1,26 @@
-# Core Reliability and Rollout Notes (2026-12-20)
+# Core reliability and rollout checks
 
-This note summarizes the six reliability, diagnostics, and documentation updates added on `fix/v4.0.0-kg-extraction-transactions` after `1847d4ab` through `bc2199c9`, along with compatibility behavior and read-only operational checks.
+The six changes between `1847d4ab` and `bc2199c9` on `fix/v4.0.0-kg-extraction-transactions` affect batch diagnostics, snapshots, full-text retrieval and version parsing.
 
-## Summary of Changes
+## Check a failed batch
 
-1. **Bounded batch failure logging and graph cascade tests**
-   - `mnemosyne/batch_tool.py` classifies exceptions raised inside `apply_beam_batch` into fixed, bounded reason codes (`memory_not_found`, `write_policy_rejected`, `sqlite_integrity`, `sqlite_operational`, `sqlite_database`, or `internal_error`) in server logs without exposing raw exception text or memory payloads to callers.
-   - `tests/test_forget_gist_cascade.py` adds regression coverage verifying that `forget()` and `forget_memory()` cascade cleanly to derived gists and knowledge-graph triples when the last parent memory is removed.
+`apply_beam_batch` reports the failing index and operation. The server log also classifies the cause as `memory_not_found`, `write_policy_rejected`, `sqlite_integrity`, `sqlite_operational`, `sqlite_database` or `internal_error`. The classification keeps exception text and memory contents out of the diagnostic.
 
-2. **Read-only `shared_key_diagnostics` in v1 host snapshots**
-   - `mnemosyne/host_snapshot.py` adds an optional top-level `shared_key_diagnostics` object to new format `1` manifests, computed read-only against verified staged databases after writer locks are released.
-   - Historic format `1` manifests without `shared_key_diagnostics` remain valid during `restore`, and `state.shared_key_links.current_without_memory` is preserved unchanged as a legacy shared-DB-only count. See [host-snapshot.md](host-snapshot.md) for field definitions and validation rules.
+The regression tests in `tests/test_forget_gist_cascade.py` check that a batch forget removes graph edges pointing to or from the target memory and its gist node. They also check that unrelated and similarly named nodes survive, and that a later failure rolls back both the deletion and the graph changes.
 
-3. **Internal `mnemosyne.local/fullGetV1` MCP extension**
-   - `mnemosyne/mcp_server.py` and `mnemosyne/mcp_tools.py` support an optional `params._meta["mnemosyne.local/fullGetV1"]` array on `mnemosyne_get` so a compatible bridge can fetch up to 9 additional memory IDs within the same `_create_instance` call, subject to a 2 MiB serialized response budget.
-   - Public tool schemas are unchanged. See [mcp-full-get-extension.md](mcp-full-get-extension.md) for request/response bounds and prefix-fallback behavior.
+## Interpret a snapshot
 
-4. **MCP tool schema documentation alignment**
-   - `docs/api/tool-schema.mdx` was regenerated to reflect `mnemosyne_triple_end` as callable over MCP (31 MCP tools and 7 Hermes-plugin-only tools).
+New format 1 snapshots include [shared key diagnostics](host-snapshot.md) computed from staged databases after releasing the writer locks. The legacy `current_without_memory` count checks only the shared store. Inspect `target_neither` to find links unresolved in both the default and shared stores. Verify the intended deletion policy before repairing any such link.
 
-5. **Bounded regex matching for explicit version extraction**
-   - `mnemosyne/core/beam.py` extracts Pattern B (`_VERSION_EXPLICIT_RE`) as a compiled pattern anchored with a constant-time negative lookbehind `(?<![a-zA-Z])` so long uninterrupted ASCII letter runs do not trigger quadratic backtracking.
-   - `tests/test_version_regex_backtracking.py` adds equivalence checks against the prior expression and a subprocess throughput guard. Digit limits, separators, multilingual behavior, and input length limits are unchanged.
+Older format 1 snapshots remain supported without the new field. Run `python -I -m mnemosyne.host_snapshot restore --snapshot "$snapshot" --into "$new_target"` with an isolated, unused destination. A restore verifies checksums, SQLite integrity, state and any recorded shared key diagnostics without overwriting active data.
 
-## Bridge and Core Compatibility Matrix
+## Check mixed deployments
 
-- **New bridge + new core (`bc2199c9`)**: The bridge can attach `params._meta["mnemosyne.local/fullGetV1"]` on `mnemosyne_get` to reduce per-call instance initialization during multi-result full-text expansion, while falling back to individual `mnemosyne_get` calls for any unreturned suffix.
-- **New bridge + unpatched core**: An unpatched core ignores `params._meta["mnemosyne.local/fullGetV1"]` and omits `result._meta["mnemosyne.local/fullGetV1"]`, so the bridge falls back to ordinary `mnemosyne_get` calls with identical public output.
-- **Legacy bridge + new core (`bc2199c9`)**: A legacy bridge does not send `params._meta["mnemosyne.local/fullGetV1"]`, so `mnemosyne_get` executes standard single-item retrieval.
-- **Legacy snapshots + new `host_snapshot.py`**: Format `1` snapshots created before `shared_key_diagnostics` pass `restore` checksum, SQLite integrity, and `state` checks without modification.
+A bridge that supports [fullGetV1](mcp-full-get-extension.md) can request up to nine extra IDs in the same `mnemosyne_get` call. The core limits the additional serialized data to 2 MiB. The bridge retrieves any missing suffix with individual requests. This fallback also covers a core that ignores the extension. An older bridge continues to request one record at a time. Public tool schemas stay unchanged. The regenerated tool reference marks `mnemosyne_triple_end` as available over MCP.
 
-## Read-Only Operational and Deployment Checks
+## Verify a release
 
-Run verification against isolated or staged copies rather than live stores:
-
-- **Use an isolated copy for restore checks**: `mnemosyne.host_snapshot restore` validates SHA-256 checksums, SQLite integrity (including `sqlite_vec` tables), `state` counts, and `shared_key_diagnostics` equality against a target directory. Running restore checks into a temporary directory avoids writer-lock contention and prevents accidental mutation of active production databases.
-- **Source-independent release and venv checks**: Verify the deployed runtime environment without relying on a source checkout:
-  - Confirm the installed package metadata version matches the expected local build stamp (`4.0.0+local.<short-sha>`) via `python -I -c "print(__import__('importlib.metadata', fromlist=['version']).version('mnemosyne-memory'))"`.
-  - Confirm `sqlite_vec` and `mcp` import cleanly inside the target venv and that an MCP `initialize` and `tools/list` probe reports 31 MCP tools from the Python backend.
-  - When verifying from a source checkout, run `python3 scripts/verify-docs.py` to confirm generated docs match the code.
+1. From an empty directory outside the source checkout, run the installed interpreter with `-I -c "from importlib.metadata import version; print(version('mnemosyne-memory'))"`. Verify the package revision and the locations of the interpreter, package, state and logs on persistent storage.
+2. Use MCP `initialize` and `tools/list` against the Python backend. This revision exposes 31 tools. The Go bridge has a separate catalog. A plain GET to the backend MCP URL is insufficient for readiness.
+3. Test a restart with synthetic data and the source volume absent in a private mount namespace. Confirm that a value written before the restart is still readable afterward.
+4. Run `tests/test_version_regex_backtracking.py` in a test checkout to check version parsing. A fixed-width negative lookbehind now prevents repeated searches inside long runs of ASCII letters. The test compares results with the prior pattern and checks completion in a subprocess.
