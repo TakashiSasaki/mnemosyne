@@ -716,21 +716,26 @@ class Mnemosyne:
                 importance, json.dumps(metadata or {})
             ))
 
-            # Legacy embedding store
-            if _embeddings.available():
+            # BEAM already writes the shared memory_embeddings table. Repeating
+            # a successful API call here would send every document chunk twice.
+            # A missing vector (including a failed first pass) or a model
+            # change on a deduplicated write still needs the fallback.
+            if _embeddings.available() and cursor.execute(
+                "SELECT 1 FROM memory_embeddings WHERE memory_id = ? AND model = ?",
+                (memory_id, _embeddings._DEFAULT_MODEL),
+            ).fetchone() is None:
                 try:
                     vec = _embeddings.embed([_content])
                 except Exception as exc:
                     logger.warning(
-                        "legacy embedding storage failed for %s (%s): %s",
-                        memory_id, type(exc).__name__, exc,
+                        "fallback embedding generation failed for %s (%s)",
+                        memory_id, type(exc).__name__,
                     )
-                    vec = None
-                if vec is not None:
-                    cursor.execute("""
-                        INSERT OR REPLACE INTO memory_embeddings (memory_id, embedding_json, model)
-                        VALUES (?, ?, ?)
-                    """, (memory_id, _embeddings.serialize(vec[0]), _embeddings._DEFAULT_MODEL))
+                else:
+                    if vec is not None and len(vec) == 1:
+                        beam_module._store_working_embedding(
+                            self.conn, memory_id, vec[0], commit_vec=False
+                        )
 
             self.conn.commit()
 

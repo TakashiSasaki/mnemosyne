@@ -78,6 +78,40 @@ def test_chunked_document_pins_endpoint_and_limits_across_requests(monkeypatch, 
     assert embeddings._embedding_caps() == (1, 3)
 
 
+@pytest.mark.parametrize("transient_failure", [False, True])
+def test_dual_write_embeds_each_document_once_and_recovers_missing_vectors(
+    tmp_path, monkeypatch, transient_failure
+):
+    from mnemosyne.core.memory import Mnemosyne
+
+    memory = Mnemosyne(session_id="dual-write", db_path=tmp_path / "memory.db")
+    note = "Document with 日本語 and Unicode 🍵."
+    calls = []
+
+    def embed(inputs):
+        assert inputs == [note]
+        calls.append(embeddings._DEFAULT_MODEL)
+        if transient_failure and len(calls) == 1:
+            raise RuntimeError("transient failure")
+        return np.ones((1, embeddings.EMBEDDING_DIM), dtype=np.float32)
+
+    monkeypatch.setattr(embeddings, "available", lambda: True)
+    monkeypatch.setattr(embeddings, "embed", embed)
+    mid = memory.remember(note, source="test")
+    assert mid and len(calls) == 1 + int(transient_failure)
+    assert memory.conn.execute("SELECT content FROM memories WHERE id=?", (mid,)).fetchone()[0] == note
+    if beam._wm_vec_available(memory.conn):
+        assert beam.vec_working_coverage(memory.conn)["missing_vec_working_rows"] == 0
+
+    # A deduplicated write can still need the fallback after a model change.
+    monkeypatch.setattr(embeddings, "_DEFAULT_MODEL", "another-model")
+    assert memory.remember(note, source="test") == mid
+    assert calls.count("another-model") == 1
+    assert memory.conn.execute(
+        "SELECT model FROM memory_embeddings WHERE memory_id=?", (mid,)
+    ).fetchone()[0] == "another-model"
+
+
 def test_snapshot_round_trip_and_corruption_detection(tmp_path):
     root = tmp_path / "data"
     bank = root / "banks/work/mnemosyne.db"
