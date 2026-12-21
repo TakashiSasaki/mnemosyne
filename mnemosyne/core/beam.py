@@ -5172,6 +5172,19 @@ def _wm_vec_delete(conn: sqlite3.Connection, memory_id: str) -> None:
     conn.execute("DELETE FROM vec_working WHERE rowid = ?", (rowid,))
 
 
+def _embedding_for_update(memory_id: str, content: str):
+    """Return the replacement vector, or None for a keyword-only update."""
+    try:
+        if _embeddings.available():
+            vectors = _embeddings.embed([content])
+            if vectors is not None and len(vectors):
+                return vectors[0]
+    except Exception as exc:
+        # A provider failure must not leave the old text's vector searchable.
+        logger.warning("Embedding refresh failed for %s (%s)", memory_id, type(exc).__name__)
+    return None
+
+
 def _invalidate_working_embedding(conn: sqlite3.Connection, memory_id: str) -> None:
     """Best-effort delete of a working row's derived vectors from both stores.
 
@@ -9215,6 +9228,48 @@ class BeamMemory:
         """DEPRECATED: Use get_working_stats() instead. Kept for backward compatibility."""
         return self.get_working_stats()
 
+    def _apply_validated_update(
+        self, memory_id: str, previous_content: str, new_content: str, validator: str
+    ) -> None:
+        """Apply an admitted correction inside the caller's validation transaction.
+
+        The caller inserts the validation history entry before committing. Generate
+        the vector before acquiring the write lock, then check that the reviewed
+        text is still current. Storage errors must roll back the whole correction.
+        """
+        vector = _embedding_for_update(memory_id, new_content)
+        conn = self.conn
+        changed = conn.execute(
+            "UPDATE working_memory SET content = ?, validator = ?, "
+            "validated_at = CURRENT_TIMESTAMP, "
+            "validation_count = COALESCE(validation_count, 0) + 1 "
+            "WHERE id = ? AND content IS ?",
+            (new_content, validator, memory_id, previous_content),
+        )
+        if changed.rowcount != 1:
+            raise RuntimeError("memory changed during validation")
+
+        # Only the Mnemosyne wrapper creates this mirror. Preserve ownership
+        # when an agent validates another session's global memory.
+        if conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'memories'"
+        ).fetchone():
+            conn.execute(
+                "UPDATE memories SET content = ? WHERE id = ? AND session_id = "
+                "(SELECT session_id FROM working_memory WHERE id = ?)",
+                (new_content, memory_id, memory_id),
+            )
+
+        if _vec_table_exists(conn, "vec_working") and not _wm_vec_available(conn):
+            raise RuntimeError("cannot refresh existing vec_working index")
+        if vector is None:
+            _invalidate_working_embedding(conn, memory_id)
+        else:
+            _store_working_embedding(conn, memory_id, vector, commit_vec=False, strict_vec=True)
+        conn._after_commit_hooks.append(
+            lambda: self._invalidate_query_cache_after_commit("validate_update")
+        )
+
     def update_working(self, memory_id: str, content: str = None,
                        importance: float = None, pinned: int = None,
                        timestamp: str = None, _write_policy=None) -> Optional[bool]:
@@ -9294,20 +9349,18 @@ class BeamMemory:
         # FTS5 is handled by the wm_au trigger (AFTER UPDATE OF content),
         # but memory_embeddings must be recomputed explicitly.
         if content_changed and affected > 0:
-            refreshed = False
-            if _embeddings.available():
+            vector = _embedding_for_update(memory_id, content)
+            if vector is not None:
                 try:
-                    vec = _embeddings.embed([content])
-                    if vec is not None and len(vec) > 0:
-                        _store_working_embedding(self.conn, memory_id, vec[0])
-                        refreshed = True
+                    _store_working_embedding(self.conn, memory_id, vector)
                 except Exception as exc:
                     logger.warning(
                         "update_working: embedding refresh failed for %s"
                         " (%s): %s",
                         memory_id, type(exc).__name__, exc,
                     )
-            if not refreshed:
+                    vector = None
+            if vector is None:
                 # The content changed but no fresh derived vector was produced
                 # (provider unavailable, no vectors returned, or embed raised):
                 # drop the old vector so dense recall never pairs the new

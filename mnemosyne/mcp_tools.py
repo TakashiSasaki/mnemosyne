@@ -736,13 +736,7 @@ def _handle_validate(arguments: Dict[str, Any]) -> Dict[str, Any]:
                 target_beam._delete_derived_memory_rows(conn, memory_id)
                 target_beam._delete_orphaned_legacy_mirror(conn, memory_id)
             elif action == "update":
-                conn.execute(
-                    "UPDATE working_memory SET content = ?, validator = ?, "
-                    "validated_at = CURRENT_TIMESTAMP, "
-                    "validation_count = COALESCE(validation_count, 0) + 1 "
-                    "WHERE id = ?",
-                    (new_content, validator, memory_id),
-                )
+                target_beam._apply_validated_update(memory_id, prev_content, new_content, validator)
             elif action == "invalidate":
                 conn.execute(
                     "UPDATE working_memory SET valid_until = CURRENT_TIMESTAMP, "

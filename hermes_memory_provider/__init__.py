@@ -4063,14 +4063,8 @@ class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
                     if gists_table is not None:
                         conn.execute("DELETE FROM gists WHERE memory_id = ?", (memory_id,))
                     conn.execute("DELETE FROM working_memory WHERE id = ?", (memory_id,))
-                elif action == "update":
-                    conn.execute(
-                        "UPDATE working_memory SET content = ?, validator = ?, "
-                        "validated_at = CURRENT_TIMESTAMP, "
-                        "validation_count = COALESCE(validation_count, 0) + 1 "
-                        "WHERE id = ?",
-                        (new_content, validator, memory_id),
-                    )
+                elif action == "update" and hasattr(target_beam, "_apply_validated_update"):
+                    target_beam._apply_validated_update(memory_id, prev_content, new_content, validator)
                 elif action == "invalidate":
                     conn.execute(
                         "UPDATE working_memory SET valid_until = CURRENT_TIMESTAMP, "
@@ -4079,7 +4073,7 @@ class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
                         "WHERE id = ?",
                         (validator, memory_id),
                     )
-                else:  # attest
+                else:  # attest, or update with a separately installed older core
                     conn.execute(
                         "UPDATE working_memory SET validator = ?, "
                         "validated_at = CURRENT_TIMESTAMP, "
@@ -4087,6 +4081,15 @@ class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
                         "WHERE id = ?",
                         (validator, memory_id),
                     )
+                    if action == "update":
+                        # Older cores expose only update_working. Keep its commit
+                        # inside the transaction opened by the attestation above.
+                        from mnemosyne.core.beam import _deferred_commits
+                        with _deferred_commits(conn):
+                            if not target_beam.update_working(
+                                memory_id, content=new_content, _write_policy=policy
+                            ):
+                                raise RuntimeError("memory update rejected")
 
                 # Append to ring buffer (trigger trims to last 3 per memory_id)
                 conn.execute(
