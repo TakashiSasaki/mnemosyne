@@ -76,8 +76,16 @@ assert declared_schema.get_provider_config_schema("mnemosyne") is None
 
 provider = MnemosyneMemoryProvider()
 schema = memory_setup._schema_of(provider)
-assert len(schema) == 12
-assert {field["key"] for field in schema} >= {"default_scope", "profile_isolation", "tools"}
+expected_keys = {
+    "auto_sleep", "sleep_threshold", "reflect", "vector_type", "ignore_patterns",
+    "write_classifier", "profile_isolation", "shared_surface_path", "shared_surface_read",
+    "skip_contexts", "sync_roles", "default_scope", "tools",
+}
+assert len(schema) == len(expected_keys)
+assert {field["key"] for field in schema} == expected_keys
+classifier = next(field for field in schema if field["key"] == "write_classifier")
+assert classifier["default"] == "off"
+assert classifier["choices"] == ["off", "warn", "strict"]
 
 config_path = hermes_home / "config.yaml"
 config_path.parent.mkdir(parents=True, exist_ok=True)
