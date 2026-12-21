@@ -24,6 +24,8 @@ import sqlite3
 from typing import List, Dict
 from pathlib import Path
 
+from mnemosyne.paths import local_data_dir
+
 # --- Configuration ---
 # Derive EMBEDDING_DIM from the embeddings module so it always matches
 # the configured model (e.g. 384 for bge-small-en-v1.5, 1024 for
@@ -64,7 +66,7 @@ class BinaryVectorStore:
             self.conn = conn
             self.db_path = db_path or Path(":memory:")
         else:
-            self.db_path = db_path or Path.home() / ".hermes" / "mnemosyne" / "data" / "mnemosyne.db"
+            self.db_path = db_path or local_data_dir() / "mnemosyne.db"
             self.conn = sqlite3.connect(str(self.db_path), check_same_thread=False)
         self.table_name = table_name
         self.conn.row_factory = sqlite3.Row

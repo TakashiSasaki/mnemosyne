@@ -52,6 +52,8 @@ from mnemosyne.batch_tool import (
     validate_batch_operations,
 )
 
+from mnemosyne.paths import default_data_dir, default_home, standalone_home
+
 logger = logging.getLogger(__name__)
 
 if TYPE_CHECKING:
@@ -168,13 +170,13 @@ _GET_STATS_SCHEMA = _SchemaProxy("mnemosyne_stats")
 # Helper functions
 # ---------------------------------------------------------------------------
 
-_HERMES_HOME = os.environ.get("HERMES_HOME", str(Path.home() / ".hermes"))
-_MNEMOSYNE_HOME = os.environ.get("MNEMOSYNE_HOME", str(Path(_HERMES_HOME) / "mnemosyne"))
+_MNEMOSYNE_HOME = os.environ.get("MNEMOSYNE_HOME", str(default_home()))
 
 
 def _shared_db_path() -> Path:
     """Return the shared surface DB path."""
-    return Path(os.environ.get("MNEMOSYNE_SHARED_DB_PATH", str(Path(_MNEMOSYNE_HOME) / "data" / "shared" / "mnemosyne.db")))
+    data = default_data_dir() if standalone_home() else Path(_MNEMOSYNE_HOME) / "data"
+    return Path(os.environ.get("MNEMOSYNE_SHARED_DB_PATH", data / "shared" / "mnemosyne.db"))
 
 
 def _create_instance(session_id: str = None, author_id: str = None,

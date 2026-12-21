@@ -19,6 +19,8 @@ from datetime import datetime
 from pathlib import Path
 from typing import Dict
 
+from mnemosyne.paths import default_data_dir
+
 logger = logging.getLogger(__name__)
 
 
@@ -38,7 +40,7 @@ def get_default_paths():
     auto-backup -- operate on a different database than the one in use. The
     precedence mirrors beam:
 
-    * data dir: ``MNEMOSYNE_DATA_DIR`` if set, else
+    * data dir: ``MNEMOSYNE_DATA_DIR`` if set, else the standalone data directory or
       ``$HERMES_HOME/mnemosyne/data`` (``HERMES_HOME`` defaults to ``~/.hermes``).
     * backups: ``MNEMOSYNE_BACKUP_DIR`` if set, else a ``backups`` dir alongside
       the data dir.
@@ -47,11 +49,7 @@ def get_default_paths():
     store whenever ``MNEMOSYNE_DATA_DIR`` or ``HERMES_HOME`` was set, so
     operations failed with "Database not found".
     """
-    if os.environ.get("MNEMOSYNE_DATA_DIR"):
-        data_dir = Path(os.environ["MNEMOSYNE_DATA_DIR"])
-    else:
-        root = Path(os.environ.get("HERMES_HOME", Path.home() / ".hermes"))
-        data_dir = root / "mnemosyne" / "data"
+    data_dir = default_data_dir()
     backup_dir = Path(
         os.environ.get("MNEMOSYNE_BACKUP_DIR", data_dir.parent / "backups")
     )

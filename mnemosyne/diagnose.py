@@ -3,8 +3,7 @@ Mnemosyne Diagnostics
 =====================
 PII-safe debug logging for troubleshooting installation and runtime issues.
 
-Logs to $HERMES_HOME/mnemosyne/logs/diagnose_YYYY-MM-DD_HHMMSS.jsonl,
-or ~/.hermes/mnemosyne/logs when HERMES_HOME is unset.
+Logs to logs/diagnose_YYYY-MM-DD_HHMMSS.jsonl under the active Mnemosyne home.
 Never includes memory content, user queries, or API keys.
 
 Supports --fix mode: auto-installs missing dependencies.
@@ -23,11 +22,12 @@ from mnemosyne.runtime_diagnostics import (
     resolve_python_executable,
 )
 
+from mnemosyne.paths import default_home, standalone_home
+
+
 def _default_log_dir() -> Path:
-    """Resolve diagnostics beside the active Hermes home."""
-    hermes_home = os.environ.get("HERMES_HOME")
-    base = Path(hermes_home).expanduser() if hermes_home else Path.home() / ".hermes"
-    return base / "mnemosyne" / "logs"
+    """Resolve diagnostics beside the active store."""
+    return default_home() / "logs"
 
 
 LOG_DIR = _default_log_dir()
@@ -324,7 +324,7 @@ def run_diagnostics(
         "MNEMOSYNE_LLM_BASE_URL",
         "MNEMOSYNE_VEC_TYPE",
         "MNEMOSYNE_WM_MAX_ITEMS",
-        "HERMES_HOME",
+        "MNEMOSYNE_STANDALONE" if standalone_home() else "HERMES_HOME",
     ]
     for var in env_vars:
         log("env", var, _safe_env(var))

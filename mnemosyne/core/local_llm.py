@@ -5,7 +5,7 @@ Lightweight on-device summarization for the sleep/consolidation cycle.
 Uses llama-cpp-python (ARM64 + x86_64 native) with ctransformers fallback.
 Falls back to aaak encoding if the model is unavailable or inference fails.
 
-Model cache: ~/.hermes/mnemosyne/models/
+The model cache lives in the models directory under the Mnemosyne home.
 Default model: openbmb/MiniCPM5-1B-GGUF (Q4_K_M, ~656MB)
 """
 
@@ -20,12 +20,14 @@ from typing import List, Optional, Tuple
 from mnemosyne.core.config import peek, peek_bool, resolve_llm_enabled
 from mnemosyne.core.user_agent import application_user_agent
 
+from mnemosyne.paths import local_home
+
 # --- Config ------------------------------------------------------------------
 # The shipped artifact, in one place: the size notice below has to recognise it
 # however it was selected.
 _SHIPPED_MODEL = ("openbmb/MiniCPM5-1B-GGUF", "MiniCPM5-1B-Q4_K_M.gguf")
 DEFAULT_MODEL_REPO, DEFAULT_MODEL_FILE = _SHIPPED_MODEL
-MODEL_CACHE_DIR = Path.home() / ".hermes" / "mnemosyne" / "models"
+MODEL_CACHE_DIR = local_home() / "models"
 
 logger = logging.getLogger(__name__)
 

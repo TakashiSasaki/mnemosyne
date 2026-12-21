@@ -21,6 +21,7 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 
 from mnemosyne.core.user_agent import application_user_agent
+from mnemosyne.paths import standalone_home
 
 
 logger = logging.getLogger(__name__)
@@ -222,7 +223,7 @@ _FASTEMBED_CACHE_DIR = (
     _cfg("fastembed_cache_dir")
     or os.environ.get("MNEMOSYNE_FASTEMBED_CACHE_DIR")
     or os.path.join(
-        os.environ.get("HERMES_HOME", os.path.expanduser("~/.hermes")),
+        standalone_home() or os.environ.get("HERMES_HOME", os.path.expanduser("~/.hermes")),
         "cache",
         "fastembed",
     )
@@ -1206,6 +1207,7 @@ try:
     _CONFIG_FILE_PRESENT_AT_IMPORT = _default_config_path().is_file()
     _CONFIG_FILE_AT_IMPORT = (
         "MNEMOSYNE_DATA_DIR/config.yaml" if os.environ.get("MNEMOSYNE_DATA_DIR")
+        else "MNEMOSYNE_HOME/data/config.yaml" if standalone_home()
         else "HERMES_HOME/mnemosyne/config.yaml" if os.environ.get("HERMES_HOME")
         else "~/.hermes/mnemosyne/config.yaml"
     )

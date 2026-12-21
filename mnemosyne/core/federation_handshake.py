@@ -96,6 +96,7 @@ from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 from mnemosyne.core import fleet_census
+from mnemosyne.paths import default_data_dir, standalone_home
 
 logger = logging.getLogger(__name__)
 
@@ -265,6 +266,8 @@ def root_db_path(fleet_root: Path) -> Path:
     ``data/mnemosyne.db``. R7 §(b) names this bank the second-ranked
     canonical holder.
     """
+    if standalone_home():
+        return default_data_dir() / "mnemosyne.db"
     mnemosyne_home = os.environ.get("MNEMOSYNE_HOME") or str(Path(fleet_root) / "mnemosyne")
     return Path(mnemosyne_home) / "data" / "mnemosyne.db"
 
@@ -336,6 +339,9 @@ def resolve_fleet_root(home_bank: Path,
     override = os.environ.get(fleet_census.FLEET_ROOT_ENV)
     if override:
         return Path(override).expanduser()
+    # A sibling profiles directory does not opt an independent service into a fleet.
+    if standalone_home():
+        return None
     return fleet_root_for_bank(home_bank)
 
 

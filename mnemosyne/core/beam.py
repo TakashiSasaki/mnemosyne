@@ -42,6 +42,8 @@ from datetime import date, datetime, timedelta, timezone
 from typing import List, Dict, Optional, Any, Set, Union, Tuple, Callable, Sequence, FrozenSet, Collection
 from pathlib import Path
 
+from mnemosyne.paths import default_data_dir
+
 
 def _recall_id_batches(conn, ids, reserved=0):
     """Yield distinct IDs within the live bind limit, reserving fixed parameters.
@@ -585,13 +587,7 @@ _VERSION_EXPLICIT_RE = re.compile(
     re.IGNORECASE,
 )
 
-# On Fly.io and other ephemeral VMs, only ~/.hermes is persisted.
-# Default to the legacy Hermes path so memories survive restarts.
-_DEFAULT_ROOT = Path(
-    os.environ.get("HERMES_HOME")
-    or (Path(os.environ["HOME"]) / ".hermes" if os.environ.get("HOME") else Path.home() / ".hermes")
-)
-DEFAULT_DATA_DIR = _DEFAULT_ROOT / "mnemosyne" / "data"
+DEFAULT_DATA_DIR = default_data_dir()
 DEFAULT_DB_PATH = DEFAULT_DATA_DIR / "mnemosyne.db"
 
 _thread_local = threading.local()
@@ -618,10 +614,6 @@ def _env_truthy(name: str) -> bool:
 # When enabled: broader FTS5 OR semantics, larger vector scan limits, always-include vectors.
 # Set MNEMOSYNE_BEAM_OPTIMIZATIONS=1 to activate for BEAM benchmarking only.
 _BEAM_MODE = _env_truthy("MNEMOSYNE_BEAM_OPTIMIZATIONS")
-
-if os.environ.get("MNEMOSYNE_DATA_DIR"):
-    DEFAULT_DATA_DIR = Path(os.environ.get("MNEMOSYNE_DATA_DIR"))
-    DEFAULT_DB_PATH = DEFAULT_DATA_DIR / "mnemosyne.db"
 
 
 def _default_data_dir() -> Path:

@@ -85,6 +85,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import List, Dict, Optional
 
+from mnemosyne.paths import local_home
+
 
 # Default DB location. Mirrors BeamMemory's default (the main mnemosyne.db) so a
 # standalone CanonicalStore() lands in the same database the provider wires it
@@ -92,7 +94,7 @@ from typing import List, Dict, Optional
 # honored without importing beam (avoids a circular import).
 def _default_db_path() -> Path:
     data_dir = os.environ.get("MNEMOSYNE_DATA_DIR")
-    base = Path(data_dir) if data_dir else (Path.home() / ".hermes" / "mnemosyne" / "data")
+    base = Path(data_dir) if data_dir else (local_home() / "data")
     return base / "mnemosyne.db"
 
 

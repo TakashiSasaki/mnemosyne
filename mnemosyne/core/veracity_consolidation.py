@@ -36,6 +36,8 @@ from typing import Dict, List, Optional
 from dataclasses import dataclass
 from pathlib import Path
 
+from mnemosyne.paths import local_data_dir
+
 _EPHEMERAL_STATE_WORDS = frozenset({
     "restarting",
     "shutting",
@@ -391,7 +393,7 @@ class VeracityConsolidator:
             self.conn = conn
             self.db_path = db_path or Path(":memory:")
         else:
-            self.db_path = db_path or Path.home() / ".hermes" / "mnemosyne" / "data" / "mnemosyne.db"
+            self.db_path = db_path or local_data_dir() / "mnemosyne.db"
             self.conn = sqlite3.connect(str(self.db_path), check_same_thread=False)
             # Apply the same PRAGMA settings BeamMemory's _get_connection
             # uses (journal_mode per MNEMOSYNE_JOURNAL_MODE, busy_timeout=5000ms). Required for

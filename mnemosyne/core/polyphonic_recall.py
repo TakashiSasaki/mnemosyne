@@ -47,6 +47,8 @@ from mnemosyne.core.veracity_consolidation import (
     compute_fact_id,
 )
 
+from mnemosyne.paths import local_data_dir
+
 def _env_disabled(name: str) -> bool:
     """A/B toggle helper: return True iff env var is set to a falsy
     value (`0`/`false`/`no`/`off`). Used by the per-voice ablation
@@ -103,7 +105,7 @@ class PolyphonicRecallEngine:
             resources and risks WAL-readback inconsistency under
             concurrent writers.
         """
-        self.db_path = db_path or Path.home() / ".hermes" / "mnemosyne" / "data" / "mnemosyne.db"
+        self.db_path = db_path or local_data_dir() / "mnemosyne.db"
         self.conn = conn  # may be None -- voices fall back to per-call open
         self._schema_pending_commit = conn is not None and conn.in_transaction
 

@@ -37,6 +37,8 @@ from mnemosyne.core.beam import (
 )
 from mnemosyne.core.journal import journal_mode
 
+from mnemosyne.paths import default_data_dir
+
 
 def _atomic_import(method):
     """Run one JSON import under a single deferred-commit scope.
@@ -78,14 +80,7 @@ def _atomic_import(method):
 
 _thread_local = threading.local()
 
-# Default data directory
-# NOTE: On Fly.io and ephemeral VMs, only ~/.hermes is persisted.
-# This MUST match beam.py's DEFAULT_DATA_DIR to avoid split-brain.
-_DEFAULT_ROOT = Path(
-    os.environ.get("HERMES_HOME")
-    or (Path(os.environ["HOME"]) / ".hermes" if os.environ.get("HOME") else Path.home() / ".hermes")
-)
-DEFAULT_DATA_DIR = _DEFAULT_ROOT / "mnemosyne" / "data"
+DEFAULT_DATA_DIR = default_data_dir()
 DEFAULT_DB_PATH = DEFAULT_DATA_DIR / "mnemosyne.db"
 
 # The portable JSON format carries these physical tables through the named
@@ -232,11 +227,6 @@ def _export_completeness(conn: sqlite3.Connection, *, include_sync_events: bool)
         "omitted_surfaces": omitted_surfaces,
         "partial_surfaces": partial_surfaces,
     }
-
-# Allow override via environment
-if os.environ.get("MNEMOSYNE_DATA_DIR"):
-    DEFAULT_DATA_DIR = Path(os.environ.get("MNEMOSYNE_DATA_DIR"))
-    DEFAULT_DB_PATH = DEFAULT_DATA_DIR / "mnemosyne.db"
 
 
 def _default_data_dir() -> Path:

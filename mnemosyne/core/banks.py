@@ -27,14 +27,10 @@ import sqlite3
 from pathlib import Path
 from typing import List
 
-# On Fly.io and other ephemeral VMs, only ~/.hermes is persisted.
-_DEFAULT_ROOT = Path(os.environ.get("HERMES_HOME", Path.home() / ".hermes"))
-DEFAULT_DATA_DIR = _DEFAULT_ROOT / "mnemosyne" / "data"
-BANKS_DIR = DEFAULT_DATA_DIR / "banks"
+from mnemosyne.paths import default_data_dir
 
-if os.environ.get("MNEMOSYNE_DATA_DIR"):
-    DEFAULT_DATA_DIR = Path(os.environ.get("MNEMOSYNE_DATA_DIR"))
-    BANKS_DIR = DEFAULT_DATA_DIR / "banks"
+DEFAULT_DATA_DIR = default_data_dir()
+BANKS_DIR = DEFAULT_DATA_DIR / "banks"
 
 
 def _default_data_dir() -> Path:

@@ -25,6 +25,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Set
 
+from mnemosyne.paths import standalone_home
+
 logger = logging.getLogger(__name__)
 
 # ---------------------------------------------------------------------------
@@ -360,6 +362,8 @@ def _default_config_path() -> Path:
     data_dir = os.environ.get("MNEMOSYNE_DATA_DIR")
     if data_dir:
         return Path(data_dir) / "config.yaml"
+    if root := standalone_home():
+        return root / "data" / "config.yaml"
     hermes_home = os.environ.get("HERMES_HOME")
     if hermes_home:
         return Path(hermes_home) / "mnemosyne" / "config.yaml"

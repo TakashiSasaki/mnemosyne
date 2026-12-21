@@ -29,8 +29,10 @@ import sqlite3
 from pathlib import Path
 from typing import List, Dict, Optional
 
+from mnemosyne.paths import local_data_dir
 
-DEFAULT_DB = Path.home() / ".hermes" / "mnemosyne" / "data" / "triples.db"
+
+DEFAULT_DB = local_data_dir() / "triples.db"
 
 
 # ---------------------------------------------------------------------------

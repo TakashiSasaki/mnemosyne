@@ -108,6 +108,8 @@ from mnemosyne.mcp_tools import (
 )
 from mnemosyne.runtime_context import set_request_token_name  # noqa: F401 (used in middleware)
 
+from mnemosyne.paths import standalone_home
+
 # ---------------------------------------------------------------------------
 # Security helpers (S1)
 # ---------------------------------------------------------------------------
@@ -821,7 +823,8 @@ async def _run_streamable_http(
 def _load_dotenv(env_file_path: Optional[str] = None) -> Optional[str]:
     """Auto-load .env file into os.environ for MCP server execution.
 
-    Search order:
+    Standalone mode reads only an explicitly selected file. Other modes
+    retain the following search order:
     1. Explicit env_file_path passed via --env-file
     2. $HERMES_HOME/.env or ~/.hermes/.env
     3. $MNEMOSYNE_HOME/.env or ~/.mnemosyne/.env
@@ -833,16 +836,17 @@ def _load_dotenv(env_file_path: Optional[str] = None) -> Optional[str]:
     if env_file_path:
         candidates.append(Path(env_file_path).expanduser())
 
-    hermes_home = os.environ.get("HERMES_HOME", os.path.expanduser("~/.hermes"))
-    candidates.append(Path(hermes_home) / ".env")
+    if not standalone_home():
+        hermes_home = os.environ.get("HERMES_HOME", os.path.expanduser("~/.hermes"))
+        candidates.append(Path(hermes_home) / ".env")
 
-    mnemosyne_home = os.environ.get("MNEMOSYNE_HOME", os.path.expanduser("~/.mnemosyne"))
-    candidates.append(Path(mnemosyne_home) / ".env")
+        mnemosyne_home = os.environ.get("MNEMOSYNE_HOME", os.path.expanduser("~/.mnemosyne"))
+        candidates.append(Path(mnemosyne_home) / ".env")
 
-    try:
-        candidates.append(Path.cwd() / ".env")
-    except Exception:
-        pass
+        try:
+            candidates.append(Path.cwd() / ".env")
+        except Exception:
+            pass
 
     loaded_path = None
     for p in candidates:

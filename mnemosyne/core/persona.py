@@ -21,6 +21,8 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
+from mnemosyne.paths import standalone_home
+
 logger = logging.getLogger(__name__)
 
 
@@ -38,7 +40,7 @@ DEFAULT_TOKEN_CAP = int(os.environ.get("MNEMOSYNE_PERSONA_TOKEN_CAP", "1500"))
 DEFAULT_PERSONA_FILE = Path(
     os.environ.get(
         "MNEMOSYNE_PERSONA_FILE",
-        str(Path.home() / ".hermes" / "memory" / "persona.md"),
+        (standalone_home() or Path.home() / ".hermes") / "memory" / "persona.md",
     )
 )
 

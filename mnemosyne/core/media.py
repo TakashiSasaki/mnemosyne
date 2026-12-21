@@ -47,6 +47,8 @@ from urllib.parse import urlsplit, urlunsplit
 
 import logging
 
+from mnemosyne.paths import local_home
+
 logger = logging.getLogger(__name__)
 
 
@@ -111,7 +113,7 @@ def _default_db_path() -> Path:
     """Resolved at call time so ``MNEMOSYNE_DATA_DIR`` is honoured without
     importing beam (which would be a circular import)."""
     data_dir = os.environ.get("MNEMOSYNE_DATA_DIR")
-    base = Path(data_dir) if data_dir else (Path.home() / ".hermes" / "mnemosyne" / "data")
+    base = Path(data_dir) if data_dir else (local_home() / "data")
     return base / "mnemosyne.db"
 
 

@@ -25,8 +25,10 @@ from pathlib import Path
 from types import ModuleType
 from typing import Any, Callable, Dict, List, Optional, Type
 
-# Plugin directory under ~/.hermes
-DEFAULT_PLUGIN_DIR = Path.home() / ".hermes" / "mnemosyne" / "plugins"
+from mnemosyne.paths import local_home
+
+# The standalone service only discovers plugins in its own home.
+DEFAULT_PLUGIN_DIR = local_home() / "plugins"
 
 logger = logging.getLogger(__name__)
 

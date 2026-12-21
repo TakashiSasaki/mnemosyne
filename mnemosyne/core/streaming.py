@@ -23,6 +23,8 @@ from dataclasses import dataclass, field, asdict
 from enum import Enum, auto
 from pathlib import Path
 
+from mnemosyne.paths import local_home
+
 
 logger = logging.getLogger(__name__)
 
@@ -285,7 +287,7 @@ class DeltaSync:
         if not isinstance(mnemosyne_instance, Mnemosyne):
             raise TypeError("DeltaSync requires a Mnemosyne instance")
         self.mnemosyne = mnemosyne_instance
-        self.checkpoint_dir = checkpoint_dir or (Path.home() / ".hermes" / "mnemosyne" / "sync")
+        self.checkpoint_dir = checkpoint_dir or (local_home() / "sync")
         self.checkpoint_dir.mkdir(parents=True, exist_ok=True)
         # Keyed by (peer_id, table) — see _checkpoint_path docstring.
         self._checkpoints: Dict[Any, SyncCheckpoint] = {}

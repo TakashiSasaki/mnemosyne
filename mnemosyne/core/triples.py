@@ -32,8 +32,12 @@ from datetime import datetime
 from pathlib import Path
 from typing import List, Dict
 
+from mnemosyne.paths import default_data_dir, standalone_home
+
 LEGACY_DATA_DIR = Path.home() / ".hermes" / "mnemosyne" / "data"
-DEFAULT_DATA_DIR = Path(os.environ.get("MNEMOSYNE_DATA_DIR", LEGACY_DATA_DIR))
+DEFAULT_DATA_DIR = (
+    default_data_dir() if standalone_home() else Path(os.environ.get("MNEMOSYNE_DATA_DIR", LEGACY_DATA_DIR))
+)
 DEFAULT_DB = DEFAULT_DATA_DIR / "triples.db"
 LEGACY_DB = LEGACY_DATA_DIR / "triples.db"
 
@@ -71,6 +75,8 @@ def _copy_legacy_db(source: Path, destination: Path) -> None:
 
 def _resolve_default_db() -> Path:
     """Return the default triples DB, copying legacy data into place if needed."""
+    if standalone_home():
+        return DEFAULT_DB
     if DEFAULT_DATA_DIR != LEGACY_DATA_DIR and not DEFAULT_DB.exists() and LEGACY_DB.exists():
         _copy_legacy_db(LEGACY_DB, DEFAULT_DB)
     return DEFAULT_DB

@@ -72,6 +72,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
+from mnemosyne.paths import default_data_dir, standalone_home
+
 logger = logging.getLogger(__name__)
 
 #: Environment override for the fleet root. Resolved at call time, never
@@ -124,7 +126,7 @@ _SKIP_DIR_NAMES = frozenset({
 def default_fleet_root() -> Path:
     """Return the fleet root, resolved fresh on every call.
 
-    ``MNEMOSYNE_FLEET_ROOT`` wins; then the Hermes root; then ``~/.hermes``
+    ``MNEMOSYNE_FLEET_ROOT`` wins; then the standalone home when enabled, then the Hermes root; then ``~/.hermes``
     — the layout the live bound was measured against. Never cached: a
     frozen root would silently census yesterday's fleet.
 
@@ -139,6 +141,8 @@ def default_fleet_root() -> Path:
     override = os.environ.get(FLEET_ROOT_ENV)
     if override:
         return Path(override).expanduser()
+    if root := standalone_home():
+        return root
     hermes_home = os.environ.get("HERMES_HOME")
     if not hermes_home:
         return Path.home() / ".hermes"
@@ -159,6 +163,8 @@ def shared_db_path(root: Path) -> Path:
     override = os.environ.get("MNEMOSYNE_SHARED_DB_PATH")
     if override:
         return Path(override).expanduser()
+    if standalone_home():
+        return default_data_dir() / "shared" / "mnemosyne.db"
     mnemosyne_home = os.environ.get("MNEMOSYNE_HOME") or str(Path(root) / "mnemosyne")
     return Path(mnemosyne_home) / "data" / "shared" / "mnemosyne.db"
 

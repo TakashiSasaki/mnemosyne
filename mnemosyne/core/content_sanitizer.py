@@ -17,6 +17,8 @@ from collections import Counter
 from pathlib import Path
 from typing import Dict, Optional, Tuple
 
+from mnemosyne.paths import local_home
+
 
 # --- Detection thresholds ---
 SIZE_HARD_CAP = 1_000_000        # 1 MB — always extract regardless of content type
@@ -34,7 +36,7 @@ def _blob_root() -> Path:
     root = os.environ.get("MNEMOSYNE_BLOB_DIR", "")
     if root:
         return Path(root)
-    return Path.home() / ".hermes" / "mnemosyne" / "blobs"
+    return local_home() / "blobs"
 
 
 def _compute_sha256(data: bytes) -> str:

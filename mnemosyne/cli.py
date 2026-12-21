@@ -13,18 +13,12 @@ import importlib.metadata
 from pathlib import Path, PureWindowsPath
 from typing import NoReturn
 
-def _default_data_dir() -> str:
-    """Resolve the default data directory used by the CLI.
+from mnemosyne.paths import default_data_dir
 
-    Keep the standalone CLI aligned with Hermes integrations:
-    MNEMOSYNE_DATA_DIR wins, then HERMES_HOME/mnemosyne/data, then the
-    historical ~/.hermes/mnemosyne/data fallback.
-    """
-    if data_dir := os.environ.get("MNEMOSYNE_DATA_DIR"):
-        return data_dir
-    if hermes_home := os.environ.get("HERMES_HOME"):
-        return str(Path(hermes_home).expanduser() / "mnemosyne" / "data")
-    return str(Path.home() / ".hermes" / "mnemosyne" / "data")
+
+def _default_data_dir() -> str:
+    """Resolve the same data directory as the storage layer."""
+    return str(default_data_dir())
 
 
 DATA_DIR = _default_data_dir()
