@@ -5,7 +5,7 @@ Use this guide to build the Mnemosyne service stack on a Linux host with systemd
 ## Build a release from GitHub
 
 ```bash
-git clone https://github.com/TakashiSasaki/mnemosyne-mcp-bridge.git
+git clone --branch mcp-bridge --single-branch https://github.com/TakashiSasaki/mnemosyne.git mnemosyne-mcp-bridge
 cd mnemosyne-mcp-bridge
 
 mnemo_runtime="$HOME/.local/opt/mnemosyne-runtime"
@@ -18,7 +18,7 @@ mnemo_release="$mnemo_runtime/releases/$(git rev-parse --short=12 HEAD)-$(date -
 cat "$mnemo_release/source-revisions"
 ```
 
-The builder archives the checked-out bridge commit and fetches the exact proxy and backend revisions from [deploy/revisions.env](../deploy/revisions.env). The proxy is published on [feature/openai-compat-proxy](https://github.com/TakashiSasaki/mnemosyne-mcp-bridge/tree/feature/openai-compat-proxy). The [backend deployment branch](https://github.com/TakashiSasaki/mnemosyne/tree/fix/v4.0.0-kg-extraction-transactions) provides long-document embedding, scoped repair and coordinated snapshots. The output includes the binaries, standalone Python environment, unit templates, configuration examples, source revisions and the installed dependency inventory. Build at the final release path so the Python environment's absolute paths stay valid.
+The builder archives the checked-out bridge commit and fetches the exact proxy and backend revisions from [deploy/revisions.env](../deploy/revisions.env). The proxy is published on [mcp-bridge-openai-compat-proxy](https://github.com/TakashiSasaki/mnemosyne/tree/mcp-bridge-openai-compat-proxy). The [backend deployment branch](https://github.com/TakashiSasaki/mnemosyne/tree/fix/v4.0.0-kg-extraction-transactions) provides long-document embedding, scoped repair and coordinated snapshots. The output includes the binaries, standalone Python environment, unit templates, configuration examples, source revisions and the installed dependency inventory. Build at the final release path so the Python environment's absolute paths stay valid.
 
 Keep the runtime and its `current` symlink, the SQLite stores, backups, credentials and service logs on a filesystem available whenever the services must run. On a host where the source checkout is on a removable filesystem, put the release and service data elsewhere. The units start their executables from the installed release.
 
@@ -123,9 +123,13 @@ systemctl --user enable --now mnemosyne-snapshot.timer
 
 For configuration rollback, repeat the switch with the previous release and its unit files. Retain the live data if only the deployment configuration changed. Use the separate restore procedure for a data rollback. If migrating a previous manual installation, archive any drop-ins that override `ExecStart`, the interpreter, or the snapshot path, and verify the effective commands with `systemctl --user cat` before starting the new release.
 
-### Check mount dependencies
+### Check mount dependencies and root filesystem isolation
 
-Inspect the effective paths and live process references for the bridge, backend, backup job, proxy and tunnel or HTTPS entry point. Include executables, working directories, shared libraries, configuration, databases and logs. Confirm that those paths resolve to the filesystems expected to remain available. Where practical, validate a disposable copy in a private mount namespace with the auxiliary filesystem absent. Verify both an already-running stack and a fresh start. Check other host processes and reverse-proxy sites separately before changing a shared mount.
+Inspect the effective paths and live process references for the bridge, backend, backup job, proxy and tunnel or HTTPS entry point. Verify that live data paths, configuration, logs, the `current` release symlink, each process executable and each working directory resolve onto the root filesystem rather than an auxiliary source mount. To confirm the stack boots without the source checkout, run a disposable copy against synthetic data in a private mount namespace with the source mount hidden by an empty directory, without issuing real unmount commands on the host. Verify both an already-running stack and a fresh start. Check other host processes and reverse-proxy sites separately before changing a shared mount.
+
+### Compatibility and health check notes
+
+For health and readiness checks, verify `/healthz` for loopback HTTP liveness and use an MCP `initialize` request (or `server/discover` via `mnemosyne-check-host`) to confirm protocol handshake and backend availability. Recent bridge updates serialize shared-key writes with fail-closed validation and key-index commit before retirement, synchronize unified default-bank deletions with key slots, unify `fullGetV1` batching and tool completion telemetry, and tighten `not_found` and log redaction behavior.
 
 ## Embedding repair and failure logs
 
