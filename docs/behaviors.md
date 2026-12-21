@@ -1,6 +1,8 @@
 # Behaviours Adjusted by `mnemosyne-mcp-bridge`
 
-Verified against unmodified upstream `mnemosyne` 4.0.0 running in the standalone `uv` environment.
+The host bundle targets the Mnemosyne 4.2.5 fork. The original observations below were made on 4.0.0.
+
+The 4.2.5 catalog adds `from_date`, `to_date` and `source` to recall, and `force` to hygiene cleanup. Both `mnemosyne_recall` and `mnemosyne_recall_full` retain caller filters during token decomposition and exact-identifier retries. Identifier retries adjust only the result limit and ranking weights. The bridge warns on a startup catalog mismatch and rejects a different catalog during reconnection. Restart it after upgrading the backend.
 
 | # | Behaviour | Layer | Status | Implementation Summary |
 |---|---|---|---|---|

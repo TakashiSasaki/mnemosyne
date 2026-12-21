@@ -22,6 +22,7 @@ type mnemosyneFixture struct {
 	mu              sync.Mutex
 	server          *httptest.Server
 	lastArgs        map[string]map[string]any
+	recallCalls     []map[string]any
 	recallByQ       map[string][]map[string]any
 	getByID         map[string]map[string]any
 	sharedStored    []map[string]any
@@ -94,9 +95,12 @@ func (mf *mnemosyneFixture) serve(w http.ResponseWriter, r *http.Request) {
 				"name":        "mnemosyne_recall",
 				"description": "Search Mnemosyne for relevant memories.",
 				"inputSchema": map[string]any{
-					"type":       "object",
-					"properties": map[string]any{"query": map[string]any{"type": "string"}, "limit": map[string]any{"type": "integer"}, "bank": map[string]any{"type": "string"}},
-					"required":   []string{"query"},
+					"type": "object",
+					"properties": map[string]any{
+						"query": map[string]any{"type": "string"}, "limit": map[string]any{"type": "integer"}, "bank": map[string]any{"type": "string"},
+						"from_date": map[string]any{"type": "string"}, "to_date": map[string]any{"type": "string"}, "source": map[string]any{"type": "string"},
+					},
+					"required": []string{"query"},
 				},
 			},
 			{
@@ -230,6 +234,7 @@ func (mf *mnemosyneFixture) serve(w http.ResponseWriter, r *http.Request) {
 		case "mnemosyne_recall", "mnemosyne_shared_recall":
 			q, _ := args["query"].(string)
 			mf.mu.Lock()
+			mf.recallCalls = append(mf.recallCalls, args)
 			hits := mf.recallByQ[q]
 			mf.mu.Unlock()
 			if hits == nil {
@@ -543,6 +548,58 @@ func TestB6ZeroResultTokenFallbackAndB9CJKHybridReranking(t *testing.T) {
 	}
 	if first["reranked"] != true || first["upstream_score"] != float64(0.382) {
 		t.Fatalf("expected reranked=true and preserved upstream_score, got: %#v", first)
+	}
+}
+
+func TestStartupReportsCatalogDrift(t *testing.T) {
+	mf := newMnemosyneFixture(t)
+	var logs bytes.Buffer
+	b, err := New(context.Background(), Config{
+		BackendURL:     mf.server.URL + "/mcp",
+		Version:        "0.2.0+test",
+		RequestTimeout: 2 * time.Second,
+		Logger:         slog.New(slog.NewTextHandler(&logs, nil)),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = b.Close()
+	for _, want := range []string{"level=WARN", "backend catalog differs from release at startup", expectedCatalogFingerprint, b.catalogFingerprint} {
+		if !strings.Contains(logs.String(), want) {
+			t.Errorf("startup log is missing %q", want)
+		}
+	}
+}
+
+func TestRecallFiltersSurviveFallbackAndIdentifierRescue(t *testing.T) {
+	for _, name := range []string{"mnemosyne_recall", "mnemosyne_recall_full"} {
+		t.Run(name, func(t *testing.T) {
+			mf := newMnemosyneFixture(t)
+			_, s := startMnemosyneBridge(t, mf)
+			args := map[string]any{
+				"query": "release_425 smoke", "bank": "default",
+				"from_date": "2026-12-01", "to_date": "2026-12-06", "source": " exact ",
+			}
+			out := callToolJSON(t, s.URL, name, args)
+			if out["count"] != float64(0) {
+				t.Fatalf("expected no matches, got %v", out)
+			}
+			mf.mu.Lock()
+			defer mf.mu.Unlock()
+			var fallback, rescue bool
+			for _, sent := range mf.recallCalls {
+				for _, field := range []string{"bank", "from_date", "to_date", "source"} {
+					if sent[field] != args[field] {
+						t.Errorf("lost %s in backend call %v", field, sent)
+					}
+				}
+				fallback = fallback || sent["query"] != args["query"]
+				rescue = rescue || (sent["query"] == args["query"] && sent["importance_weight"] == float64(0))
+			}
+			if !fallback || !rescue {
+				t.Fatalf("expected token fallback and identifier rescue, got %v", mf.recallCalls)
+			}
+		})
 	}
 }
 

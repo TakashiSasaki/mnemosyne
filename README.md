@@ -55,12 +55,12 @@ make build
 
 ## OpenAI API Compatibility Proxy
 
-This repository also contains `openai-compat-proxy` on the `feature/openai-compat-proxy` branch. It runs as a separate systemd user service and forwards Mnemosyne 4.0.0 Chat Completions requests from `127.0.0.1:8798` to OpenAI for `gpt-6-luna`. It maps `max_tokens` to `max_completion_tokens` and removes `temperature` and `stop`.
+This repository also contains `openai-compat-proxy` on the `mcp-bridge-openai-compat-proxy` branch. It runs as a separate systemd user service and forwards Mnemosyne 4.2.5 Chat Completions requests from `127.0.0.1:8798` to OpenAI for `gpt-6-luna`. It maps `max_tokens` to `max_completion_tokens` and removes `temperature` and `stop`.
 
-For this route, set `MNEMOSYNE_LLM_BASE_URL=http://127.0.0.1:8798/v1` and supply the bearer credential through `MNEMOSYNE_LLM_API_KEY`. Embedding requests use the independently configured `MNEMOSYNE_EMBEDDING_API_URL`.
+For this route, leave `llm_base_url` empty in the core's `config.yaml`, set `MNEMOSYNE_LLM_BASE_URL=http://127.0.0.1:8798/v1` and supply the bearer credential through `MNEMOSYNE_LLM_API_KEY`. Embedding requests use the independently configured `MNEMOSYNE_EMBEDDING_API_URL`.
 
 With Secure MCP Tunnel, start the user services in the order `openai-compat-proxy.service` → `mnemosyne-mcp-upstream.service` → `mnemosyne-mcp.service` → `tunnel-client@mnemosyne.service`. The tunnel client waits for HTTP 200 from `http://127.0.0.1:8787/healthz` before MCP discovery.
 
-The host builder fetches the proxy at the revision recorded in [deploy/revisions.env](deploy/revisions.env). The proxy branch documents the HTTP transformations and its standalone configuration. [Proxy runbook](https://github.com/TakashiSasaki/mnemosyne-mcp-bridge/blob/feature/openai-compat-proxy/docs/openai-compat-proxy.md)
+The host builder fetches the proxy at the revision recorded in [deploy/revisions.env](deploy/revisions.env). The proxy branch documents the HTTP transformations and its standalone configuration. [Proxy runbook](https://github.com/TakashiSasaki/mnemosyne/blob/mcp-bridge-openai-compat-proxy/docs/openai-compat-proxy.md)
 
 Licensed under the [MIT License](LICENSE).

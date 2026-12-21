@@ -1,5 +1,5 @@
-# Pinned dependencies for the standalone upstream Mnemosyne MCP server
-# managed independently of Hermes via `uv`.
+# Legacy standalone 4.0.0 comparison environment for disposable stores only.
+# Use scripts/build-host-release.sh for databases upgraded to 4.2.5.
 mnemosyne-memory[mcp]==4.0.0
 sqlite-vec==0.1.9
 numpy>=2.0

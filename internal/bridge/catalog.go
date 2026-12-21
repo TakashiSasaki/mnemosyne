@@ -10,6 +10,10 @@ import (
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
+// Normalized catalog of the 4.2.5 host fork with the pinned MCP SDK.
+// Warn on startup drift. Reconnects must match the actual startup catalog.
+const expectedCatalogFingerprint = "d0d95dddbe7461afa76430bf902b486b497d229dd9869bba6a200afd02504337"
+
 type backendCatalog struct {
 	tools, prompts []json.RawMessage
 	info           mcp.InitializeResult

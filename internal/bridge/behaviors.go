@@ -1231,10 +1231,9 @@ func runTokenDecompositionFallback(ctx context.Context, b *Bridge, toolName stri
 	if perTokenLimit < 5 {
 		perTokenLimit = 5
 	}
-	var baseArgs map[string]any
-	_ = json.Unmarshal(rawArgs, &baseArgs)
-	if baseArgs == nil {
-		baseArgs = map[string]any{}
+	baseArgs, ok := decodeArgsObject(rawArgs)
+	if !ok {
+		return nil, nil
 	}
 
 	seenIDs := map[string]bool{}
@@ -1699,23 +1698,16 @@ func resultsHaveExactIdentifier(results []any, idTokens []string) bool {
 }
 
 func runExactIdentifierRescue(ctx context.Context, b *Bridge, toolName string, origRawArgs json.RawMessage, idTokens []string) []any {
-	var baseArgs map[string]any
-	if len(origRawArgs) > 0 {
-		_ = json.Unmarshal(origRawArgs, &baseArgs)
+	// Change ranking only. Dropping source, from_date or to_date here can
+	// reintroduce a record explicitly excluded by the original recall.
+	rescueArgs, ok := decodeArgsObject(origRawArgs)
+	if !ok {
+		return nil
 	}
-	if baseArgs == nil {
-		baseArgs = map[string]any{}
-	}
-	rescueArgs := map[string]any{
-		"query":             baseArgs["query"],
-		"limit":             20,
-		"importance_weight": 0.0,
-		"fts_weight":        0.7,
-		"vec_weight":        0.3,
-	}
-	if bank, ok := baseArgs["bank"]; ok {
-		rescueArgs["bank"] = bank
-	}
+	rescueArgs["limit"] = 20
+	rescueArgs["importance_weight"] = 0.0
+	rescueArgs["fts_weight"] = 0.7
+	rescueArgs["vec_weight"] = 0.3
 	encoded, err := json.Marshal(rescueArgs)
 	if err != nil {
 		return nil

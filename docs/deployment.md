@@ -1,6 +1,6 @@
 # Deploy Mnemosyne MCP on a Linux host
 
-Use this guide to build the Mnemosyne service stack on a Linux host with systemd user services. Run the installation as the account that will own the SQLite stores. Install Bash, Git, tar, curl, jq, Python 3.12, uv and a Go toolchain that can select the version declared in `go.mod`. Building needs access to GitHub, Python package indexes and the Go module proxy configured on the destination.
+Use this guide to build the Mnemosyne service stack on a Linux host with systemd user services. Run the installation as the account that will own the SQLite stores. Install Bash, Git, tar, sha256sum, curl, jq, Python 3.12, uv and a Go toolchain that can select the version declared in `go.mod`. Building needs access to GitHub, Python package indexes and the Go module proxy configured on the destination.
 
 ## Build a release from GitHub
 
@@ -16,9 +16,10 @@ mnemo_release="$mnemo_runtime/releases/$(git rev-parse --short=12 HEAD)-$(date -
 
 ./scripts/build-host-release.sh "$mnemo_release"
 cat "$mnemo_release/source-revisions"
+(cd "$mnemo_release" && sha256sum --check SHA256SUMS)
 ```
 
-The builder archives the checked-out bridge commit and fetches the exact proxy and backend revisions from [deploy/revisions.env](../deploy/revisions.env). The proxy is published on [mcp-bridge-openai-compat-proxy](https://github.com/TakashiSasaki/mnemosyne/tree/mcp-bridge-openai-compat-proxy). The [backend deployment branch](https://github.com/TakashiSasaki/mnemosyne/tree/fix/v4.0.0-kg-extraction-transactions) provides long-document embedding, scoped repair and coordinated snapshots. The output includes the binaries, standalone Python environment, unit templates, configuration examples, source revisions and the installed dependency inventory. Build at the final release path so the Python environment's absolute paths stay valid.
+The builder archives the checked-out bridge commit and exports the exact proxy and backend commits pinned in [deploy/revisions.env](../deploy/revisions.env). It uses local Git objects when available and fetches missing commits by full ID. It checks the declared core version before stamping the exported source with the commit ID. The proxy is published on [mcp-bridge-openai-compat-proxy](https://github.com/TakashiSasaki/mnemosyne/tree/mcp-bridge-openai-compat-proxy). The [backend deployment branch](https://github.com/TakashiSasaki/mnemosyne/tree/fix/v4.0.0-kg-extraction-transactions) provides long-document embedding, scoped repair and coordinated snapshots. The output includes the binaries, standalone Python environment, unit templates, configuration examples, source revisions and the installed dependency inventory. Build at the final release path so the Python environment's absolute paths stay valid.
 
 Keep the runtime and its `current` symlink, the SQLite stores, backups, credentials and service logs on a filesystem available whenever the services must run. On a host where the source checkout is on a removable filesystem, put the release and service data elsewhere. The units start their executables from the installed release.
 
@@ -48,7 +49,9 @@ The check initializes the default and shared stores, verifies the MCP catalog an
 
 In the private `$mnemo_config/env` file, set `OPENAI_API_KEY` and change `MNEMOSYNE_NO_EMBEDDINGS` to `false` to enable direct embeddings. The example uses `text-embedding-3-small` with dimension 1536 and an 8191-byte per-input cap. Long documents are split on UTF-8 character boundaries, each section is embedded, and the existing indexes store a normalized average. The document and full-text index retain the entire text. Reuse the same model, dimension and prefixes when migrating an existing index.
 
-Set `MNEMOSYNE_LLM_API_KEY` and change `MNEMOSYNE_LLM_ENABLED` to `true` to enable the Chat Completions route through the local proxy. The proxy translates the legacy parameters for `gpt-6-luna`. Restart the upstream and bridge after editing the file. Keep the environment file and API keys on the destination host. The default working-memory retention for this bundle is 4320 hours, matching the deployment profile. Select the host's retention policy in the same file.
+Set `MNEMOSYNE_LLM_API_KEY` and change `MNEMOSYNE_LLM_ENABLED` to `true` to enable the Chat Completions route through the local proxy. The proxy translates the legacy parameters for `gpt-6-luna`. Restart the upstream and bridge after editing the file. Keep the environment file and API keys on the destination host. The example sets working-memory retention to 4320 hours. Select the host's retention policy in the same file.
+
+Check the effective configuration before sending a test request. In 4.2.5 a nonempty `llm_base_url` in `data/config.yaml` overrides the environment. Leave that YAML field empty to honor `MNEMOSYNE_LLM_BASE_URL=http://127.0.0.1:8798/v1`. Verify Chat Completions through the proxy and direct embeddings separately on synthetic data.
 
 ### HTTPS or Secure MCP Tunnel
 
@@ -102,7 +105,15 @@ mnemo_python="$mnemo_runtime/current/core/bin/python"
 
 To activate a verified restore, first stop the snapshot timer and service, the bridge, and the upstream service. Stop any other processes writing the same databases. Copy the active `data/config.yaml`, if present, and any independently managed non-SQLite files into the verified restore at their existing relative paths. The snapshot contains the selected SQLite databases and its manifest. Move the current data directory aside as a unit with its SQLite sidecars, then move the verified restore into the configured data directory. Startup recreates transient caches and lock files. Keep the moved-aside data to preserve writes that occurred after the snapshot. Start the upstream and bridge, repeat the MCP checks, and re-enable the timer. If the restored data must be rolled back, repeat the service stop and directory swap using the moved-aside original.
 
-## Switch or roll back a release
+## Migrate a 4.0 installation to 4.2.5
+
+1. Test the release on a restored snapshot first. Check embedding dimensions, vector type, model, retention, and the LLM route. Keep the existing shared-store mode. Sites using `--unify-shared-to-default` must preserve that option in their bridge service override.
+2. Pause clients and scheduled writers. Drain operations, stop the bridge and backend, and take a final coordinated snapshot including every named bank and the shared-key history. Save the configuration and any files outside the snapshot separately.
+3. Restore to a new private directory. Run the 4.2.5 core's `init_beam` for each memory database with the intended settings. Check SQLite integrity, row counts and shared-key digests. CJK indexing installs triggers that call `cjk_bigram`. All direct writers must register this function. Keep the key index separate from the memory databases.
+4. Switch the data directory, executable paths and maintenance interpreters while clients are paused. Start the backend, verify MCP, then start a fresh bridge. Its previous session cannot reconnect across this catalog change. Use the checks below, verify a snapshot restore and resume clients and scheduled jobs.
+5. An older core cannot safely write the migrated databases. A downgrade requires the matching pre-migration data and configuration. Preserve and reconcile any subsequent writes before restoring an earlier snapshot.
+
+## Switch a release with a compatible database
 
 Build and test the candidate in a new release directory. Take a fresh backup and save the previous `current` target. Stop the snapshot timer and service before changing the active release. Put the candidate unit files in the user unit directory and move the release symlink atomically.
 
@@ -121,7 +132,7 @@ systemctl --user start mnemosyne-snapshot.service
 systemctl --user enable --now mnemosyne-snapshot.timer
 ```
 
-For configuration rollback, repeat the switch with the previous release and its unit files. Retain the live data if only the deployment configuration changed. Use the separate restore procedure for a data rollback. If migrating a previous manual installation, archive any drop-ins that override `ExecStart`, the interpreter, or the snapshot path, and verify the effective commands with `systemctl --user cat` before starting the new release.
+For configuration rollback, repeat the switch with the previous release and its unit files. Retain the live data only when the replacement writer is compatible with the current schema. Use the separate restore procedure for a data rollback. If migrating a previous manual installation, archive any drop-ins that override `ExecStart`, the interpreter, or the snapshot path, and verify the effective commands with `systemctl --user cat` before starting the new release.
 
 ### Check that the release can run without the source volume
 

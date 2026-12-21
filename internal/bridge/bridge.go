@@ -304,6 +304,11 @@ func New(ctx context.Context, cfg Config) (_ *Bridge, err error) {
 		}
 	}()
 	b.catalogFingerprint = hex.EncodeToString(catalog.fingerprint[:])
+	if b.catalogFingerprint != expectedCatalogFingerprint {
+		b.logger.Warn("backend catalog differs from release at startup",
+			"expected_fingerprint", expectedCatalogFingerprint,
+			"current_fingerprint", b.catalogFingerprint)
+	}
 	info := catalog.info
 	caps := &mcp.ServerCapabilities{}
 	if info.Capabilities.Tools != nil {
