@@ -11,7 +11,7 @@ client (Antigravity / ChatGPT tunnel / Caddy HTTPS / Hermes MCP)
 
 ## Features
 
-1. **Standalone backend**. The Go bridge fronts `python -m mnemosyne.cli mcp` on `127.0.0.1:8797`. The deployment guide builds the maintained Python fork as a separate package.
+1. **Standalone backend**. The Go bridge fronts `python -m mnemosyne.cli mcp` on `127.0.0.1:8797`. The deployment guide builds the maintained Python fork as a separate package. Hermes is an optional HTTP client. The service owns its environment, data, maintenance jobs and Python runtime.
 2. **Untruncated Recall & Write-Length Guardrails (`B1`, `B2/D2`)**:
    - Upstream runs with `MNEMOSYNE_RECALL_CONTENT_CAP=100000` so `mnemosyne_recall` and `mnemosyne_shared_recall` return full untruncated memories (matching `--recall-cap=100000`).
    - Enriches `mnemosyne_remember`, `mnemosyne_shared_remember`, `mnemosyne_recall`, `mnemosyne_shared_recall`, and `mnemosyne_validate` responses with `input_length`, `stored_length`, `content_length`, `recall_cap`, and `truncated` flags.

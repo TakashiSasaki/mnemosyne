@@ -7,10 +7,13 @@ ConditionPathExists=%h/.local/share/mnemosyne/data/mnemosyne.db
 [Service]
 Type=oneshot
 UMask=0077
+WorkingDirectory=%h/.local/share/mnemosyne
+Environment=PATH=/usr/local/bin:/usr/bin:/bin
+Environment=MNEMOSYNE_STANDALONE=1
+UnsetEnvironment=HERMES_HOME HERMES_PROFILE PYTHONHOME PYTHONPATH
 TimeoutStartSec=5min
 StateDirectory=mnemosyne-backfill
 StateDirectoryMode=0700
-Environment=HERMES_HOME=%h/.local/share
 Environment=MNEMOSYNE_HOME=%h/.local/share/mnemosyne
 Environment=MNEMOSYNE_DATA_DIR=%h/.local/share/mnemosyne/data
 Environment=MNEMOSYNE_DB_PATH=%h/.local/share/mnemosyne/data/mnemosyne.db

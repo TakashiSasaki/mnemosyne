@@ -23,6 +23,14 @@ The builder archives the checked-out bridge commit and exports the exact proxy a
 
 Keep the runtime and its `current` symlink, the SQLite stores, backups, credentials and service logs on a filesystem available whenever the services must run. On a host where the source checkout is on a removable filesystem, put the release and service data elsewhere. The units start their executables from the installed release.
 
+## Run independently of Hermes
+
+Hermes and other agents can connect to the same Streamable HTTP endpoint at `http://127.0.0.1:8787/mcp`. The build and runtime require no Hermes installation, profile, gateway, plugin or virtual environment. Use a Python 3.12 installation that will remain available if a client is removed. Check the resolved interpreter path with `readlink -f "$mnemo_release/core/bin/python"`.
+
+The service units select `MNEMOSYNE_STANDALONE=1` before starting Python in isolated mode. The launcher clears inherited Hermes settings. The Core uses `MNEMOSYNE_HOME` (default `~/.local/share/mnemosyne`) for logs, blobs, plugins, caches and sync state. `MNEMOSYNE_DATA_DIR` selects the SQLite and YAML directory and defaults to `$MNEMOSYNE_HOME/data`. The private systemd environment file is `~/.config/mnemosyne/env`. In standalone mode MCP skips automatic dotenv discovery, importing legacy triples and inferring a fleet from neighboring profiles. An explicitly supplied `--env-file` still works. Existing installations running the Python package without this mode keep their profile defaults.
+
+Before retiring a client, check for older stores, blobs, plugins or model files in its home and preserve any needed data. Back up non-SQLite assets separately. Test a cold start, reads and writes, retrieval, embedding recovery, a snapshot and its restore with the client directories unavailable. Check any tunnel supervisor for inherited client paths too. No agent needs direct access to the service's data directory or provider credentials.
+
 ## Install and start a new host
 
 The following installs the default units for a fresh account. On an existing stack, review the effective units and overrides with `systemctl --user cat` and use the release-switch procedure below.
@@ -71,6 +79,8 @@ Wants=mnemosyne-mcp.service
 After=mnemosyne-mcp.service
 
 [Service]
+Environment=PATH=/usr/local/bin:/usr/bin:/bin
+UnsetEnvironment=HERMES_HOME HERMES_PROFILE PYTHONHOME PYTHONPATH
 ExecStartPre=/usr/bin/curl --fail --silent --show-error --output /dev/null --max-time 2 --retry 15 --retry-delay 1 --retry-max-time 20 --retry-connrefused http://127.0.0.1:8787/healthz
 UNIT
 
@@ -102,7 +112,7 @@ After checking the embedding route and taking a snapshot, inspect the default ba
 
 ```bash
 mnemo_python="$mnemo_runtime/current/core/bin/python"
-"$mnemo_python" -I -m mnemosyne.host_backfill --db "$mnemo_home/data/mnemosyne.db" --missing --limit 5
+MNEMOSYNE_STANDALONE=1 MNEMOSYNE_HOME="$mnemo_home" "$mnemo_python" -I -m mnemosyne.host_backfill --db "$mnemo_home/data/mnemosyne.db" --missing --limit 5
 systemctl --user enable --now mnemosyne-backfill.timer
 systemctl --user start mnemosyne-backfill.service
 systemctl --user list-timers --all mnemosyne-backfill.timer
@@ -121,7 +131,7 @@ Restore into a new private directory. The command checks each database's checksu
 
 ```bash
 mnemo_python="$mnemo_runtime/current/core/bin/python"
-"$mnemo_python" -m mnemosyne.host_snapshot restore \
+MNEMOSYNE_STANDALONE=1 MNEMOSYNE_HOME="$mnemo_home" "$mnemo_python" -I -m mnemosyne.host_snapshot restore \
   --snapshot "$mnemo_home/backups/host-snapshots/<archive>" \
   --into "$mnemo_home/verified-restore-<archive>"
 ```
@@ -192,6 +202,7 @@ For a specific active working-memory ID with a missing embedding, run the comman
 ```bash
 systemd-run --user --wait --pipe --collect \
   -p "EnvironmentFile=$HOME/.config/mnemosyne/env" \
+  -E MNEMOSYNE_STANDALONE=1 -E "MNEMOSYNE_HOME=$mnemo_home" \
   -E MNEMOSYNE_EMBEDDING_CHUNK_DOCUMENTS=true \
   "$mnemo_python" -I -m mnemosyne.host_backfill \
   --db "$mnemo_home/data/mnemosyne.db" --memory-id '<memory-id>' \

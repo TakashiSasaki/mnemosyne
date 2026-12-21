@@ -6,8 +6,10 @@ Wants=network-online.target openai-compat-proxy.service
 [Service]
 Type=simple
 UMask=0077
-# Keep legacy Hermes-relative Mnemosyne paths in the standalone service directory.
-Environment=HERMES_HOME=%h/.local/share
+WorkingDirectory=%h/.local/share/mnemosyne
+Environment=PATH=/usr/local/bin:/usr/bin:/bin
+Environment=MNEMOSYNE_STANDALONE=1
+UnsetEnvironment=HERMES_HOME HERMES_PROFILE PYTHONHOME PYTHONPATH
 Environment=MNEMOSYNE_HOME=%h/.local/share/mnemosyne
 Environment=MNEMOSYNE_DATA_DIR=%h/.local/share/mnemosyne/data
 Environment=MNEMOSYNE_DB_PATH=%h/.local/share/mnemosyne/data/mnemosyne.db

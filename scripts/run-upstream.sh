@@ -1,14 +1,15 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Launch the unmodified upstream Mnemosyne MCP server from its standalone
-# uv-managed virtual environment (completely independent of Hermes).
-MNEMOSYNE_HOME_DIR="${MNEMOSYNE_HOME:-$HOME/.local/share/mnemosyne}"
-UPSTREAM_PYTHON="${MNEMOSYNE_UPSTREAM_PYTHON:-$MNEMOSYNE_HOME_DIR/venv/bin/python}"
+# Launch the pinned backend without inheriting a client profile or Python path.
+unset HERMES_HOME HERMES_PROFILE PYTHONHOME PYTHONPATH
+export MNEMOSYNE_STANDALONE=1
+export MNEMOSYNE_HOME="${MNEMOSYNE_HOME:-$HOME/.local/share/mnemosyne}"
+UPSTREAM_PYTHON="${MNEMOSYNE_UPSTREAM_PYTHON:-$MNEMOSYNE_HOME/venv/bin/python}"
 
 if [ ! -x "$UPSTREAM_PYTHON" ]; then
     echo "Error: Standalone Mnemosyne Python not found at $UPSTREAM_PYTHON" >&2
     exit 1
 fi
 
-exec "$UPSTREAM_PYTHON" -m mnemosyne.cli mcp "$@"
+exec "$UPSTREAM_PYTHON" -I -B -m mnemosyne.cli mcp "$@"
