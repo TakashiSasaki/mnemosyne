@@ -20,7 +20,7 @@ def test_embedding_chunking_preserves_unicode_boundaries_and_query_behavior(monk
     monkeypatch.setattr(embeddings, "_is_disabled", lambda: False)
     batches = []
 
-    def fake_api(inputs):
+    def fake_api(inputs, base_url=None):
         batches.append(list(inputs))
         capped = embeddings._cap_for_api(inputs)
         return np.array([[0, 1] if "尾" in text else [1, 0] for text in capped], dtype=np.float32)
@@ -43,6 +43,39 @@ def test_embedding_chunking_preserves_unicode_boundaries_and_query_behavior(monk
         assert batches[-1] == ["q: " + text]
     finally:
         embeddings._embed_query_cached.cache_clear()
+
+
+@pytest.mark.parametrize("fail_second", [False, True])
+def test_chunked_document_pins_endpoint_and_limits_across_requests(monkeypatch, fail_second):
+    monkeypatch.setenv("MNEMOSYNE_EMBEDDING_CHUNK_DOCUMENTS", "true")
+    monkeypatch.setenv("MNEMOSYNE_EMBEDDING_MAX_BYTES", "6")
+    monkeypatch.setenv("MNEMOSYNE_EMBEDDING_MAX_CHARS", "2")
+    monkeypatch.setattr(embeddings, "_get_prefix", lambda _: "")
+    monkeypatch.setattr(embeddings, "_is_api_model", lambda _: True)
+    monkeypatch.setattr(embeddings, "_is_disabled", lambda: False)
+    endpoints = []
+
+    def fake_api(inputs, base_url=None):
+        endpoints.append(base_url)
+        monkeypatch.setenv("MNEMOSYNE_EMBEDDING_MAX_BYTES", "3")
+        monkeypatch.setenv("MNEMOSYNE_EMBEDDING_MAX_CHARS", "1")
+        assert embeddings._cap_for_api(inputs) == inputs == ["本文"] * len(inputs)
+        if fail_second and len(endpoints) == 2:
+            return None
+        return np.ones((len(inputs), 2), dtype=np.float32)
+
+    monkeypatch.setattr(embeddings, "_embed_api", fake_api)
+    monkeypatch.setattr(
+        embeddings, "_effective_base_url",
+        lambda: "https://second.invalid" if endpoints else "https://first.invalid",
+    )
+    if fail_second:
+        with pytest.raises(RuntimeError, match="returned no vectors"):
+            embeddings.embed(["本文" * 17])
+    else:
+        assert embeddings.embed(["本文" * 17]).shape == (1, 2)
+    assert endpoints == ["https://first.invalid"] * 2
+    assert embeddings._embedding_caps() == (1, 3)
 
 
 def test_snapshot_round_trip_and_corruption_detection(tmp_path):

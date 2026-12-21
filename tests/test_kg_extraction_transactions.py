@@ -1,4 +1,4 @@
-"""Regression tests for v4.0.0 KG extraction transactions, session_id
+"""Regression tests for host KG extraction transactions, session_id
 forwarding, and single-pass extraction caching.
 """
 
@@ -55,7 +55,7 @@ def test_mnemosyne_and_beam_remember_store_kg_triples_parity(
         with patch.object(
             ext_mod,
             "_extract_facts_impl",
-            return_value=(synthetic_facts, synthetic_triples),
+            return_value=(synthetic_facts, synthetic_triples, True),
         ):
             beam = BeamMemory(db_path=beam_db, session_id="sess-parity")
             beam.remember(
@@ -96,7 +96,7 @@ def test_kg_triples_rollback_on_outer_transaction_failure(monkeypatch, tmp_path)
     with patch.object(
         ext_mod,
         "_extract_facts_impl",
-        return_value=(["User uses SQLite"], synthetic_triples),
+        return_value=(["User uses SQLite"], synthetic_triples, True),
     ):
         try:
             with _deferred_commits(mem.conn, immediate=True):
@@ -122,7 +122,7 @@ def test_kg_triples_no_duplicate_active_rows_on_reingest(monkeypatch, tmp_path):
     with patch.object(
         ext_mod,
         "_extract_facts_impl",
-        return_value=(["User prefers dark mode"], [("User", "prefers", "dark mode")]),
+        return_value=(["User prefers dark mode"], [("User", "prefers", "dark mode")], True),
     ):
         mem.remember("First mention: I prefer dark mode.", extract=True)
         mem.remember("Second mention: I prefer dark mode.", extract=True)
@@ -191,6 +191,7 @@ def test_remember_extract_runs_single_llm_pass_and_keeps_unscoped_fresh(
         return (
             ["User lives in Tokyo"],
             [("User", "lives_in", "Tokyo")],
+            True,
         )
 
     db_path = tmp_path / "single_pass.db"
@@ -204,6 +205,28 @@ def test_remember_extract_runs_single_llm_pass_and_keeps_unscoped_fresh(
         # serve stale cached entries.
         ext_mod.extract_facts("I live in Tokyo.")
         assert calls == 2
+
+
+def test_scoped_extraction_isolates_results_and_retries_unsuccessful_tier_chains():
+    text = "Scoped extraction must not poison later writes"
+    triples = [("Arden", "inspects", "greenhouse")]
+    with patch.object(
+        ext_mod, "_extract_facts_impl",
+        side_effect=[([], [], False), (["Fact"], triples, True)],
+    ) as impl:
+        with ext_mod.scoped_extract_cache():
+            assert ext_mod.extract_facts_safe(text) == []
+            assert ext_mod.extract_triples_for_beam(text) == []
+            assert impl.call_count == 1
+        with ext_mod.scoped_extract_cache():
+            for _ in range(3):
+                facts, relations = ext_mod.extract_facts_with_triples(text)
+                assert facts == ["Fact"]
+                assert relations == [("Arden", "inspects", "greenhouse")]
+                facts.clear()
+                relations.clear()
+            assert impl.call_count == 2
+    assert ext_mod._EXTRACT_CACHE.get(text) is None
 
 
 def test_remember_extract_handles_impl_exception_gracefully(monkeypatch, tmp_path):
@@ -253,7 +276,7 @@ def test_store_kg_triples_rollback_on_partial_failure_mnemosyne_and_beam(
             with patch.object(
                 ext_mod,
                 "_extract_facts_impl",
-                return_value=(["User lives in London"], failing_triples),
+                return_value=(["User lives in London"], failing_triples, True),
             ):
                 store = cls(db_path=db_path, session_id=f"sess-{label}")
                 mem_id = store.remember(
@@ -298,7 +321,7 @@ def test_store_kg_triples_multi_triple_supersede_success(monkeypatch, tmp_path):
         with patch.object(
             ext_mod,
             "_extract_facts_impl",
-            return_value=(["User moved to Tokyo"], new_triples),
+            return_value=(["User moved to Tokyo"], new_triples, True),
         ):
             store = cls(db_path=db_path, session_id=f"sess-ok-{label}")
             store.remember("I moved to Tokyo and work on Project Alpha.", extract=True)
@@ -376,7 +399,7 @@ def test_scoped_extract_cache_caches_error_within_call_and_retries_next_remember
         calls += 1
         if calls == 1:
             raise RuntimeError("transient llm outage")
-        return (["User likes Rust"], [("User", "likes", "Rust")])
+        return (["User likes Rust"], [("User", "likes", "Rust")], True)
 
     db_path = tmp_path / "retry_after_err.db"
     mem = Mnemosyne(db_path=db_path, session_id="sess-retry")
@@ -410,7 +433,7 @@ def test_scoped_extract_cache_nested_and_thread_local_isolation():
         calls_by_thread[tid] = calls_by_thread.get(tid, 0) + 1
         if tid == main_tid:
             raise RuntimeError("main thread boom")
-        return (["Fact B"], [("B", "has", "fact")])
+        return (["Fact B"], [("B", "has", "fact")], True)
 
     main_tid = threading.get_ident()
 
@@ -534,7 +557,7 @@ def test_store_kg_triples_warns_when_sqlite_busy_exhausted_without_double_llm(
     def extract_once(text):
         nonlocal llm_calls
         llm_calls += 1
-        return (["User likes Go"], [("User", "likes", "Go")])
+        return (["User likes Go"], [("User", "likes", "Go")], True)
 
     # Acquire the writer lock AFTER working_memory insert (so remember() reaches
     # _store_kg_triples) by hooking _store_kg_triples's busy_timeout + lock.
@@ -710,4 +733,3 @@ def test_deferred_commits_validates_max_attempts_preserving_state(
     assert conn._defer_commit is False
     rows = conn.execute("SELECT id FROM caller_markers ORDER BY id").fetchall()
     assert [r[0] for r in rows] == [42, 99]
-
