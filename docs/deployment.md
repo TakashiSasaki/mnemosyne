@@ -123,13 +123,27 @@ systemctl --user enable --now mnemosyne-snapshot.timer
 
 For configuration rollback, repeat the switch with the previous release and its unit files. Retain the live data if only the deployment configuration changed. Use the separate restore procedure for a data rollback. If migrating a previous manual installation, archive any drop-ins that override `ExecStart`, the interpreter, or the snapshot path, and verify the effective commands with `systemctl --user cat` before starting the new release.
 
-### Check mount dependencies and root filesystem isolation
+### Check that the release can run without the source volume
 
-Inspect the effective paths and live process references for the bridge, backend, backup job, proxy and tunnel or HTTPS entry point. Verify that live data paths, configuration, logs, the `current` release symlink, each process executable and each working directory resolve onto the root filesystem rather than an auxiliary source mount. To confirm the stack boots without the source checkout, run a disposable copy against synthetic data in a private mount namespace with the source mount hidden by an empty directory, without issuing real unmount commands on the host. Verify both an already-running stack and a fresh start. Check other host processes and reverse-proxy sites separately before changing a shared mount.
+Inspect the effective units on the new host. Include override files, timer-driven jobs, the proxy and any tunnel or HTTPS entry point. Check the release, interpreter, configuration, state, backup and log paths after following symlinks. For example, these commands show the installed bridge and its actual working directory.
 
-### Compatibility and health check notes
+```bash
+pid=$(systemctl --user show mnemosyne-mcp.service -p MainPID --value)
+test "$pid" -gt 1
+for path in "/proc/$pid/exe" "/proc/$pid/cwd" "$mnemo_runtime/current" "$mnemo_home"; do
+  findmnt -T "$(readlink -e -- "$path")" -o TARGET,FSTYPE
+done
+```
 
-For health and readiness checks, verify `/healthz` for loopback HTTP liveness and use an MCP `initialize` request (or `server/discover` via `mnemosyne-check-host`) to confirm protocol handshake and backend availability. Recent bridge updates serialize shared-key writes with fail-closed validation and key-index commit before retirement, synchronize unified default-bank deletions with key slots, unify `fullGetV1` batching and tool completion telemetry, and tighten `not_found` and log redaction behavior.
+A service can hold a volume open through a file descriptor or a mapped file. Check both before maintenance. A shared reverse proxy can also hold a log for another site.
+
+In an isolated mount and network namespace, start the installed executables with an empty home, temporary stores, loopback listeners and external providers disabled. Write a synthetic shared key. Remove the source mount inside that namespace only. Read and update the same key, restart both processes, then verify the content and version again. Check the scheduled backup against the temporary stores and restore into a fresh directory.
+
+### Check protocol readiness before switching or rolling back
+
+Check the bridge's `/healthz` response and run `mnemosyne-check-host` without its optional write probe. The script checks bridge discovery, tool listing and statistics. For a direct backend check, send MCP `initialize` and `notifications/initialized`, then call `tools/list`. A plain GET to the backend MCP endpoint can return HTTP 400 while the backend is healthy. Use the same verified protocol check when restoring a previous release.
+
+The bridge validates shared writes before retiring older records and keeps key slots consistent with deletions from the default bank. Full-text expansion can use the core's optional `fullGetV1` extension. Individual lookups cover records omitted by older cores. See [bridge behavior](behaviors.md) for the response and logging contracts.
 
 ## Embedding repair and failure logs
 
