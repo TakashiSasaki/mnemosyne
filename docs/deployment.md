@@ -96,6 +96,25 @@ journalctl --user-unit mnemosyne-snapshot.service -n 10
 
 The timer runs at 18:00 UTC daily and catches up after a missed scheduled run. The snapshot job waits up to 100 seconds for maintenance and SQLite writer locks, then uses SQLite's backup API to copy the databases while writes are frozen. It validates and publishes the complete archive under `~/.local/share/mnemosyne/backups/host-snapshots` and leaves prior archives available. The manifest records file checksums, memory counts, and digests of all current and historical shared-key rows.
 
+## Automatic embedding recovery
+
+After checking the embedding route and taking a snapshot, inspect the default bank and enable the user timer. Applying a repair sends the current text of each selected note to the configured embedding provider. Use the same environment file, model, dimension, prefixes and chunking settings as the backend. Keep any host-specific overrides in sync between the two services.
+
+```bash
+mnemo_python="$mnemo_runtime/current/core/bin/python"
+"$mnemo_python" -I -m mnemosyne.host_backfill --db "$mnemo_home/data/mnemosyne.db" --missing --limit 5
+systemctl --user enable --now mnemosyne-backfill.timer
+systemctl --user start mnemosyne-backfill.service
+systemctl --user list-timers --all mnemosyne-backfill.timer
+journalctl --user-unit mnemosyne-backfill.service -n 10
+```
+
+The timer runs at minutes 07, 22, 37 and 52 each hour, with catch-up after downtime. Each pass attempts at most five active working memories without a stored embedding. The default bank includes shared notes on deployments with `--unify-shared-to-default`. The service leaves named banks, separate shared databases, archived data and episodic summaries alone. The example configuration disables embeddings until you enable the provider.
+
+The scan uses the database as its work list. A private cursor in the user state directory records only the last attempted SQLite row number. Each pass resumes after that number and wraps around. A provider or storage failure stops the pass, preserves prior successful repairs, and leaves missing rows eligible for later passes. A busy lock defers work. The worker shares the bridge maintenance lock for local operations and releases it during inference. It checks the current text again before saving both vector entries in one transaction. A concurrent edit, deletion or completed repair takes precedence.
+
+Use `mnemosyne_diagnose` to check `working_memory_without_embedding`. This count includes inactive rows. The separate `vec_working_missing` check can be zero while a note lacks both entries. For a missing search index entry with a stored vector, `repair_vec_working=true` copies that vector without any API call. See [single-note recovery](#embedding-repair-and-failure-logs) for a targeted retry.
+
 ## Restore and roll back
 
 Restore into a new private directory. The command checks each database's checksum and SQLite integrity along with the memory counts, current shared keys, and historical revisions captured at backup time.
@@ -107,7 +126,7 @@ mnemo_python="$mnemo_runtime/current/core/bin/python"
   --into "$mnemo_home/verified-restore-<archive>"
 ```
 
-To activate a verified restore, first stop the snapshot timer and service, the bridge, and the upstream service. Stop any other processes writing the same databases. Copy the active `data/config.yaml`, if present, and any independently managed non-SQLite files into the verified restore at their existing relative paths. The snapshot contains the selected SQLite databases and its manifest. Move the current data directory aside as a unit with its SQLite sidecars, then move the verified restore into the configured data directory. Startup recreates transient caches and lock files. Keep the moved-aside data to preserve writes that occurred after the snapshot. Start the upstream and bridge, repeat the MCP checks, and re-enable the timer. If the restored data must be rolled back, repeat the service stop and directory swap using the moved-aside original.
+To activate a verified restore, first stop the snapshot and backfill timers and services, the bridge, and the upstream service. Stop any other processes writing the same databases. Copy the active `data/config.yaml`, if present, and any independently managed non-SQLite files into the verified restore at their existing relative paths. The snapshot contains the selected SQLite databases and its manifest. Move the current data directory aside as a unit with its SQLite sidecars, then move the verified restore into the configured data directory. Startup recreates transient caches and lock files. Keep the moved-aside data to preserve writes that occurred after the snapshot. Start the upstream and bridge, repeat the MCP checks, and re-enable the timers. If the restored data must be rolled back, repeat the service stop and directory swap using the moved-aside original.
 
 ## Migrate a 4.0 installation to 4.2.5
 
@@ -119,9 +138,12 @@ To activate a verified restore, first stop the snapshot timer and service, the b
 
 ## Switch a release with a compatible database
 
-Build and test the candidate in a new release directory. Take a fresh backup and save the previous `current` target. Stop the snapshot timer and service before changing the active release. Put the candidate unit files in the user unit directory and move the release symlink atomically.
+Build and test the candidate in a new release directory. Take a fresh backup and save the previous `current` target. Stop the maintenance timers and services before changing the active release. Put the candidate unit files in the user unit directory and move the release symlink atomically.
 
 ```bash
+if systemctl --user cat mnemosyne-backfill.timer >/dev/null 2>&1; then
+  systemctl --user stop mnemosyne-backfill.timer mnemosyne-backfill.service
+fi
 systemctl --user stop mnemosyne-snapshot.timer mnemosyne-snapshot.service
 install -m 644 "$mnemo_release"/units/* "$mnemo_units/"
 mnemo_switch=$(mktemp -d "$mnemo_runtime/.switch-XXXXXX")
@@ -134,6 +156,9 @@ curl -fsS --retry 20 --retry-connrefused --retry-delay 1 http://127.0.0.1:8787/h
 "$mnemo_runtime/current/bin/mnemosyne-check-host"
 systemctl --user start mnemosyne-snapshot.service
 systemctl --user enable --now mnemosyne-snapshot.timer
+if [ -f "$mnemo_release/units/mnemosyne-backfill.timer" ]; then
+  systemctl --user enable --now mnemosyne-backfill.timer
+fi
 ```
 
 For configuration rollback, repeat the switch with the previous release and its unit files. Retain the live data only when the replacement writer is compatible with the current schema. Use the separate restore procedure for a data rollback. If migrating a previous manual installation, archive any drop-ins that override `ExecStart`, the interpreter, or the snapshot path, and verify the effective commands with `systemctl --user cat` before starting the new release.
@@ -168,8 +193,9 @@ For a specific active working-memory ID with a missing embedding, run the comman
 systemd-run --user --wait --pipe --collect \
   -p "EnvironmentFile=$HOME/.config/mnemosyne/env" \
   -E MNEMOSYNE_EMBEDDING_CHUNK_DOCUMENTS=true \
-  "$mnemo_python" -m mnemosyne.host_backfill \
-  --db "$mnemo_home/data/shared/mnemosyne.db" --memory-id '<memory-id>'
+  "$mnemo_python" -I -m mnemosyne.host_backfill \
+  --db "$mnemo_home/data/mnemosyne.db" --memory-id '<memory-id>' \
+  --lock "$XDG_RUNTIME_DIR/mnemosyne-maintenance.lock"
 ```
 
 Check `journalctl --user-unit mnemosyne-snapshot.service` for snapshot failures. The bridge journal records when the backend startup wait begins and whether it recovers or reaches its deadline. The upstream journal distinguishes embedding generation errors from index write errors. The one-off backfill command reports these two stages separately as well.

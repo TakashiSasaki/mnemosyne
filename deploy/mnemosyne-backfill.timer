@@ -1,0 +1,10 @@
+[Unit]
+Description=Check Mnemosyne for missing working-memory embeddings every 15 minutes
+
+[Timer]
+OnCalendar=*-*-* *:07,22,37,52:00 UTC
+AccuracySec=30s
+Persistent=true
+
+[Install]
+WantedBy=timers.target

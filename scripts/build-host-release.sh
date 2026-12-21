@@ -77,7 +77,8 @@ install -m 755 "$stage/bridge/scripts/run-upstream.sh" "$release/bin/mnemosyne-r
 install -m 755 "$stage/bridge/scripts/check-host.sh" "$release/bin/mnemosyne-check-host"
 install -m 644 "$deploy/mnemosyne-mcp-bridge.service" "$release/units/mnemosyne-mcp.service"
 install -m 644 "$deploy/mnemosyne-mcp-upstream.service" "$deploy/mnemosyne-snapshot.service" \
-    "$deploy/mnemosyne-snapshot.timer" "$release/units/"
+    "$deploy/mnemosyne-snapshot.timer" "$deploy/mnemosyne-backfill.service" \
+    "$deploy/mnemosyne-backfill.timer" "$release/units/"
 # Keep the standalone proxy template on its own branch, with the same release
 # pointer as the other units when building this bundle.
 sed 's|%h/.local/bin/openai-compat-proxy |%h/.local/opt/mnemosyne-runtime/current/bin/openai-compat-proxy |' \

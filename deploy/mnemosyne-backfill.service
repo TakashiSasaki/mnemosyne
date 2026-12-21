@@ -1,0 +1,20 @@
+[Unit]
+Description=Restore missing Mnemosyne working-memory embeddings
+Requisite=mnemosyne-mcp.service
+After=mnemosyne-mcp.service mnemosyne-snapshot.service
+ConditionPathExists=%h/.local/share/mnemosyne/data/mnemosyne.db
+
+[Service]
+Type=oneshot
+UMask=0077
+TimeoutStartSec=5min
+StateDirectory=mnemosyne-backfill
+StateDirectoryMode=0700
+Environment=HERMES_HOME=%h/.local/share
+Environment=MNEMOSYNE_HOME=%h/.local/share/mnemosyne
+Environment=MNEMOSYNE_DATA_DIR=%h/.local/share/mnemosyne/data
+Environment=MNEMOSYNE_DB_PATH=%h/.local/share/mnemosyne/data/mnemosyne.db
+Environment=MNEMOSYNE_EMBEDDING_CHUNK_DOCUMENTS=true
+EnvironmentFile=%h/.config/mnemosyne/env
+UnsetEnvironment=MNEMOSYNE_LLM_API_KEY
+ExecStart=%h/.local/opt/mnemosyne-runtime/current/core/bin/python -I -B -m mnemosyne.host_backfill --db %h/.local/share/mnemosyne/data/mnemosyne.db --missing --limit 5 --lock %t/mnemosyne-maintenance.lock --state-dir %S/mnemosyne-backfill --apply

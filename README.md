@@ -52,6 +52,7 @@ make build
 - `deploy/mnemosyne-mcp-upstream.service` runs the standalone backend on `127.0.0.1:8797`.
 - `deploy/mnemosyne-mcp-bridge.service` runs the installed Go bridge on `127.0.0.1:8787`.
 - `deploy/mnemosyne-snapshot.timer` schedules the coordinated SQLite backup.
+- `deploy/mnemosyne-backfill.timer` checks the default bank every 15 minutes and [restores missing working embeddings](docs/deployment.md#automatic-embedding-recovery) in small batches.
 
 ## OpenAI API Compatibility Proxy
 

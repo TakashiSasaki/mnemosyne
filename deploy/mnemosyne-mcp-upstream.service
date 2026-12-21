@@ -15,6 +15,7 @@ Environment=MNEMOSYNE_SHARED_DB_PATH=%h/.local/share/mnemosyne/data/shared/mnemo
 Environment=MNEMOSYNE_BACKUP_DIR=%h/.local/share/mnemosyne/backups
 Environment=MNEMOSYNE_LEXICAL_GATE_MIN=0.15
 Environment=MNEMOSYNE_RECALL_CONTENT_CAP=100000
+Environment=MNEMOSYNE_EMBEDDING_CHUNK_DOCUMENTS=true
 Environment=MNEMOSYNE_UPSTREAM_PYTHON=%h/.local/opt/mnemosyne-runtime/current/core/bin/python
 EnvironmentFile=%h/.config/mnemosyne/env
 ExecStartPre=%h/.local/opt/mnemosyne-runtime/current/core/bin/python -I -m mnemosyne.cli --version
