@@ -26,6 +26,12 @@ The bundled service accepts 65,000 Unicode code points per ordinary note. Shared
 
 The recall cap is 100,000 characters. The shorter preview in a successful write response describes only the start of the note. With document chunking enabled, 8,191 bytes limits each embedding input. The complete stored text remains available to full-text search and retrieval.
 
+## Correcting a note with `mnemosyne_validate`
+
+The pinned Core embeds the full `new_content` for `action="update"` using the same document pipeline as ordinary updates. It commits the text, validation history, legacy mirror (if present), and search indexes together. If the embedding provider is unavailable or returns no vector, the correction remains searchable by text and both old vector entries are removed. A storage failure or a concurrent edit to the reviewed text aborts the correction. The response still reports `validation_update` on success, including text-only success.
+
+For a keyed shared note, use `mnemosyne_shared_remember` with `expected_version` and `expected_memory_id` to publish a new revision. Updating the underlying memory by ID does not advance the shared key history.
+
 ## B1 details: where the limits come from
 
 Verified against upstream `mnemosyne` 4.0.0 (`mnemosyne/core/beam.py` and `mnemosyne/mcp_tools.py`).
