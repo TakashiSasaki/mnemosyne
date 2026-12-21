@@ -18,6 +18,7 @@ provider instance.
 
 from __future__ import annotations
 
+import runpy
 import subprocess
 import sys
 import tempfile
@@ -27,6 +28,12 @@ from pathlib import Path
 import pytest
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
+
+
+def test_setup_is_inert_during_provider_discovery(monkeypatch):
+    """Hermes imports sibling modules under the plugin namespace, even setup.py."""
+    monkeypatch.setitem(sys.modules, "setuptools", None)
+    runpy.run_path(str(REPO_ROOT / "setup.py"), run_name="_hermes_user_memory.mnemosyne.setup")
 
 
 def test_register_registers_single_provider_in_root_repo_layout():

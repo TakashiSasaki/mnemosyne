@@ -22,7 +22,7 @@ def extras(request):
         return tomllib.loads(source)["project"]["optional-dependencies"]
     setup_call = next(
         node.value
-        for node in ast.parse(source).body
+        for node in ast.walk(ast.parse(source))
         if isinstance(node, ast.Expr)
         and isinstance(node.value, ast.Call)
         and isinstance(node.value.func, ast.Name)
