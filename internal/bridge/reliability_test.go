@@ -400,12 +400,12 @@ func TestMaintenanceLockFailureRedactsPathAndLogsRef(t *testing.T) {
 }
 
 func TestFullGetV1Outcomes(t *testing.T) {
-	makeItems := func(n int) []map[string]any {
+	makeItems := func(n, recallCap int) []map[string]any {
 		out := make([]map[string]any, n)
 		for i := range n {
 			out[i] = map[string]any{
 				"id":        strings.Join([]string{"id", string(rune('a' + i))}, "-"),
-				"content":   strings.Repeat("x", DefaultRecallCap),
+				"content":   strings.Repeat("x", recallCap),
 				"truncated": true,
 			}
 		}
@@ -414,7 +414,7 @@ func TestFullGetV1Outcomes(t *testing.T) {
 
 	t.Run("one_result_no_extension", func(t *testing.T) {
 		m := newFullGetMockBackend(t)
-		m.recallItems = makeItems(1)
+		m.recallItems = makeItems(1, DefaultRecallCap)
 		_, s, logs := startMockBridge(t, m, nil)
 		res := callToolJSON(t, s.URL, "mnemosyne_recall_full", map[string]any{"query": "q", "limit": 12})
 		if res["full_fetch"] != true || res["any_truncated"] != false {
@@ -433,7 +433,10 @@ func TestFullGetV1Outcomes(t *testing.T) {
 
 	t.Run("over_10_results_batches", func(t *testing.T) {
 		m := newFullGetMockBackend(t)
-		m.recallItems = makeItems(12)
+		// Exercise the truncation boundary for all twelve hits without
+		// spending the mock's request deadline decoding 1.2 MB under -race.
+		const batchCap = 128
+		m.recallItems = makeItems(12, batchCap)
 		m.handleGet = func(id string, extraIDs []string, callNum int) (map[string]any, map[string]any, bool, int) {
 			entries := make([]any, 0, len(extraIDs))
 			for _, eid := range extraIDs {
@@ -447,7 +450,9 @@ func TestFullGetV1Outcomes(t *testing.T) {
 			return map[string]any{"status": "ok", "memory": map[string]any{"id": id, "content": "full-" + id}},
 				map[string]any{fullGetV1MetaKey: entries}, false, 200
 		}
-		_, s, logs := startMockBridge(t, m, nil)
+		_, s, logs := startMockBridge(t, m, func(cfg *Config) {
+			cfg.RecallCap = batchCap
+		})
 		res := callToolJSON(t, s.URL, "mnemosyne_recall_full", map[string]any{"query": "q", "limit": 12})
 		results := res["results"].([]any)
 		if len(results) != 12 {
@@ -467,7 +472,7 @@ func TestFullGetV1Outcomes(t *testing.T) {
 
 	t.Run("legacy_core_no_extension_and_invalid_prefix_fallback", func(t *testing.T) {
 		m := newFullGetMockBackend(t)
-		m.recallItems = makeItems(4)
+		m.recallItems = makeItems(4, DefaultRecallCap)
 		m.handleGet = func(id string, extraIDs []string, callNum int) (map[string]any, map[string]any, bool, int) {
 			if callNum == 1 {
 				return map[string]any{"status": "ok", "memory": map[string]any{"id": id, "content": "full-" + id}},
@@ -497,7 +502,7 @@ func TestFullGetV1Outcomes(t *testing.T) {
 
 	t.Run("primary_contradiction_ignores_meta_and_no_retry", func(t *testing.T) {
 		m := newFullGetMockBackend(t)
-		m.recallItems = makeItems(3)
+		m.recallItems = makeItems(3, DefaultRecallCap)
 		m.handleGet = func(id string, extraIDs []string, callNum int) (map[string]any, map[string]any, bool, int) {
 			if callNum == 1 {
 				return map[string]any{"status": "ok", "memory": map[string]any{"id": "mismatched-primary", "content": "bad"}},
