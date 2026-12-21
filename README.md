@@ -15,7 +15,7 @@ client (Antigravity / ChatGPT tunnel / Caddy HTTPS / Hermes MCP)
 2. **Untruncated Recall & Write-Length Guardrails (`B1`, `B2/D2`)**:
    - Upstream runs with `MNEMOSYNE_RECALL_CONTENT_CAP=100000` so `mnemosyne_recall` and `mnemosyne_shared_recall` return full untruncated memories (matching `--recall-cap=100000`).
    - Enriches `mnemosyne_remember`, `mnemosyne_shared_remember`, `mnemosyne_recall`, `mnemosyne_shared_recall`, and `mnemosyne_validate` responses with `input_length`, `stored_length`, `content_length`, `recall_cap`, and `truncated` flags.
-   - Returns full `stored_content` on `mnemosyne_shared_remember` and enforces write-size caps (`--max-write-chars=2000` on `remember`/`update`/`remember_canonical`/`validate(update)`/`batch`, `--max-shared-write-chars=1000` effective chars on `shared_remember`), rejecting over-length writes with split guidance.
+   - The installed service accepts 65,000 characters per note and reserves up to 20 extra characters for shared prefixes (`--max-write-chars=65000`, `--max-shared-write-chars=65020`). Running the binary without those flags uses the conservative 2,000 and 1,000 defaults. Shared writes return the full `stored_content`. Over-limit writes return split guidance.
 3. **Single-Call Shared Memory Readback (`B10`, `mnemosyne_shared_get` & `mnemosyne_get`)**:
    - Adds `mnemosyne_shared_get` (`memory_id` or `key`) for pure-read, 1-call retrieval of shared surface memories (`sf_...` IDs and keyed rules) with strict store isolation (never reads private tenant banks).
    - Extends `mnemosyne_get` with `store='surface'|'private'` (and `bank='surface'|'shared'` alias + automatic `sf_...` shared lookup when `bank`/`store` are omitted) and enriches store/recall responses with `get_tool` and `get_arguments`.

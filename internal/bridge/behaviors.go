@@ -126,6 +126,15 @@ func adjustToolDefinition(tool *mcp.Tool, lim behaviorLimits) {
 			tool.Description = strings.TrimSpace(tool.Description) +
 				fmt.Sprintf(" Note: New shared memories are limited to <= %d effective characters (including the 'Surface <kind>: ' prefix); over-length or invalid writes return isError=true with machine-readable error_code. Pass optional 'key' for idempotent shared rule revisions (revision_status: 'created' | 'unchanged' | 'updated') and 'expected_version' / 'expected_memory_id' for conflict detection. Read back in one call via mnemosyne_shared_get (by memory_id or key). Reads via mnemosyne_shared_recall return full untruncated content (up to %d characters).", lim.MaxSharedWriteChars, lim.RecallCap)
 		}
+		if lim.MaxSharedWriteChars > 0 {
+			longestPrefix := 0
+			for _, kind := range AllowedSharedKinds {
+				longestPrefix = max(longestPrefix, utf8.RuneCountInString(computeSurfaceContent("", kind)))
+			}
+			if n := lim.MaxSharedWriteChars - longestPrefix; n > 0 {
+				tool.Description += fmt.Sprintf(" A body of up to %d characters fits every supported kind.", n)
+			}
+		}
 		adjustSharedRememberSchema(&tool.InputSchema)
 		relaxMetadataSchema(&tool.InputSchema)
 	case "mnemosyne_shared_recall":

@@ -45,6 +45,10 @@ loginctl show-user "$(id -un)" -p Linger
 
 The check initializes the default and shared stores, verifies the MCP catalog and reads statistics. The example environment supports this initial test without paid APIs. To exercise a synthetic write, search and exact retrieval on a disposable store, run `mnemosyne-check-host --write-probe`. For boot before the first login, enable linger for the service account with the destination's administrative permissions.
 
+### Long notes
+
+Preserve `--max-write-chars 65000 --max-shared-write-chars 65020` when overriding the bridge command. The extra 20 characters cover the longest automatic shared prefix. Keep the backend's `MNEMOSYNE_RECALL_CONTENT_CAP=100000` aligned with the bridge's `--recall-cap` default. Check the limits in MCP `tools/list` after startup. On an isolated store, compare the full Unicode body returned by `get`, `shared_get` and recall with the submitted text.
+
 ### Embedding and consolidation providers
 
 In the private `$mnemo_config/env` file, set `OPENAI_API_KEY` and change `MNEMOSYNE_NO_EMBEDDINGS` to `false` to enable direct embeddings. The example uses `text-embedding-3-small` with dimension 1536 and an 8191-byte per-input cap. Long documents are split on UTF-8 character boundaries, each section is embedded, and the existing indexes store a normalized average. The document and full-text index retain the entire text. Reuse the same model, dimension and prefixes when migrating an existing index.

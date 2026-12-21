@@ -20,6 +20,12 @@ The 4.2.5 catalog adds `from_date`, `to_date` and `source` to recall, and `force
 | B12 | Revising shared operational rules creates duplicate `sf_...` entries or risks blind overwrites | bridge | Implemented | Added optional `key`, `expected_version`, and `expected_memory_id` on `mnemosyne_shared_remember` (and `key` lookup on `mnemosyne_shared_get`), reporting `revision_status` (`created`, `unchanged`, `updated`), publishing `bridge_shared_keys.db` before retiring prior owned rows for a different `memory_id`, rejecting stale updates with `VERSION_CONFLICT`, and forbidding destructive pre-forget / compensation replay. |
 | B13 | Agents may assume `metadata` fields are indexed or filterable by `recall` | bridge | Implemented | Documented in `mnemosyne_remember`, `mnemosyne_shared_remember`, and `mnemosyne_batch` schemas that `metadata` is payload-only (not embedded, FTS-indexed, or filterable), and added guidance in `mnemosyne_recall` / `mnemosyne_recall_full` / `mnemosyne_shared_recall` pointing to `mnemosyne_recall_canonical`, `mnemosyne_triple_query`, and `mnemosyne_shared_get` for structured lookups. |
 
+## Host write limits
+
+The bundled service accepts 65,000 Unicode code points per ordinary note. Shared writes have a 65,020-character effective limit so every supported kind has room for 65,000 body characters. The automatic prefix uses 14 characters for `meta`, 18 for `identity` and 20 for `correction` or `preference`. Existing recognized prefixes are counted once. Over-limit errors report the applicable `max_body_length`. The command-line defaults remain 2,000 and 1,000 when the service flags are absent.
+
+The recall cap is 100,000 characters. The shorter preview in a successful write response describes only the start of the note. With document chunking enabled, 8,191 bytes limits each embedding input. The complete stored text remains available to full-text search and retrieval.
+
 ## B1 details: where the limits come from
 
 Verified against upstream `mnemosyne` 4.0.0 (`mnemosyne/core/beam.py` and `mnemosyne/mcp_tools.py`).
