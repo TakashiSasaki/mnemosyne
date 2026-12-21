@@ -12,20 +12,19 @@ from contextlib import closing
 import pytest
 
 from mnemosyne.core.media_tool import remember_media_tool
-from mnemosyne.mcp_tools import _TOOL_HANDLERS, get_tool_definitions, handle_tool_call
+from mnemosyne.mcp_tools import (
+    _TOOL_HANDLERS,
+    _execute_get,
+    get_tool_definitions,
+    handle_tool_call,
+)
 
 # Handlers that hand the whole arguments dict to another function read their
 # properties there.
-_DELEGATES = {"mnemosyne_remember_media": remember_media_tool}
+_DELEGATES = {"mnemosyne_remember_media": remember_media_tool, "mnemosyne_get": _execute_get}
 
 # Properties read through a shared helper rather than by name in the handler.
 _HELPER_READS = {"bank": "_resolve_bank(arguments)"}
-
-# Known handlers that drop an advertised property. Each entry is a defect with
-# its own fix; it is listed so this guard still catches every new one.
-_KNOWN_DROPPED = {
-    "mnemosyne_triple_add": {"valid_until", "supersede"},
-}
 
 
 @pytest.fixture
@@ -94,23 +93,40 @@ def test_every_schema_property_reaches_handler():
         schema = tool.get("input_schema") or tool.get("inputSchema") or {}
         source = inspect.getsource(_TOOL_HANDLERS[name])
         if name in _DELEGATES:
-            source += inspect.getsource(_DELEGATES[name])
+            delegate = _DELEGATES[name]
+            assert f"{delegate.__name__}(" in source, f"{name} no longer calls its delegate"
+            source += inspect.getsource(delegate)
         for prop in schema.get("properties", {}):
             if f'"{prop}"' in source or f"'{prop}'" in source:
                 continue
             if prop in _HELPER_READS and _HELPER_READS[prop] in source:
                 continue
-            if prop in _KNOWN_DROPPED.get(name, set()):
-                continue
             dropped.setdefault(name, []).append(prop)
     assert dropped == {}, f"schema properties no handler reads: {dropped}"
 
 
-def test_known_dropped_entries_are_still_dropped():
-    """Remove a _KNOWN_DROPPED entry once its handler reads the property."""
-    for name, props in _KNOWN_DROPPED.items():
-        source = inspect.getsource(_TOOL_HANDLERS[name])
-        for prop in props:
-            assert f'"{prop}"' not in source and f"'{prop}'" not in source, (
-                f"{name} now reads {prop!r}; drop it from _KNOWN_DROPPED"
-            )
+def test_triple_add_preserves_expiry_and_concurrent_values(tmp_path, monkeypatch):
+    """Both lifecycle fields must survive dispatch and affect dated reads."""
+    monkeypatch.setenv("MNEMOSYNE_DATA_DIR", str(tmp_path))
+    monkeypatch.setenv("MNEMOSYNE_NO_EMBEDDINGS", "1")
+    key = {"subject": "Maya", "predicate": "speaks", "bank": "default"}
+    handle_tool_call(
+        "mnemosyne_triple_add", {**key, "object": "English", "valid_from": "2025-01-01"}
+    )
+    handle_tool_call(
+        "mnemosyne_triple_add",
+        {
+            **key,
+            "object": "French",
+            "valid_from": "2025-02-01",
+            "valid_until": "2025-03-01",
+            "supersede": False,
+        },
+    )
+
+    def values_as_of(day):
+        result = handle_tool_call("mnemosyne_triple_query", {**key, "as_of": day})
+        return {row["object"] for row in result["results"]}
+
+    assert values_as_of("2025-02-10") == {"English", "French"}
+    assert values_as_of("2025-03-01") == {"English"}
