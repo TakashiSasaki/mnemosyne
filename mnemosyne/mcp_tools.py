@@ -347,6 +347,21 @@ def _handle_remember(arguments: Dict[str, Any]) -> Dict[str, Any]:
     if memory_id is None:
         return {"status": "filtered", "bank": bank}
 
+    # Auto-pin keyed shared memories written via the unified bridge path so
+    # they are exempt from mnemosyne_sleep consolidation and TTL/size trimming.
+    if (
+        source == "surface_manual"
+        and isinstance(metadata, dict)
+        and isinstance(metadata.get("shared_key"), str)
+        and metadata.get("shared_key").strip()
+        and hasattr(mem, "beam")
+        and hasattr(mem.beam, "update_working")
+    ):
+        try:
+            mem.beam.update_working(memory_id, pinned=1)
+        except Exception:
+            logger.warning("failed to pin keyed shared memory_id=%s", memory_id)
+
     return {
         "status": "stored",
         "memory_id": memory_id,
