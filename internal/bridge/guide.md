@@ -16,7 +16,7 @@ This Mnemosyne MCP server serves persistent cross-session and cross-agent memory
    - Pass `key="<stable-key>"` to `mnemosyne_shared_remember` for idempotent single-active-revision rules (`expected_version` / `expected_memory_id` for optimistic concurrency).
    - Set `veracity` accurately (`stated` for user assertions, `tool` for verified tool/command output, `inferred` for derived conclusions).
 2. **Direct Structured Facts (Deterministic, Zero-LLM)**:
-   - `mnemosyne_remember_canonical`: Single-source-of-truth identity/constant `(category, name)` slots that must not contradict themselves over time (does not decay or get compressed by `sleep`).
+   - `mnemosyne_remember_canonical`: Single-source-of-truth identity/constant `(category, name)` slots that must not contradict themselves over time (does not decay or get compressed by `sleep`, and is NOT searched by `mnemosyne_recall` / `mnemosyne_recall_full`). Use `mnemosyne_move_canonical` (not remember+forget) to change a slot's category or name atomically while preserving history.
    - `mnemosyne_triple_add`: Temporal `(subject, predicate, object)` knowledge-graph edges with `valid_from` / `valid_until` and optional `source` provenance label.
 3. **Ephemeral Scratchpad (`mnemosyne_scratchpad_write`)**:
    - Temporary session-only working notes not intended for long-term consolidation.
@@ -24,7 +24,7 @@ This Mnemosyne MCP server serves persistent cross-session and cross-agent memory
 ## 3. Querying Memories & Recording Identifiers
 
 - **Avoid truncation**: Prefer `mnemosyne_recall_full` to retrieve full untruncated content in one call. When using `mnemosyne_recall`, follow up with `mnemosyne_get(memory_id=...)` if `truncated=true`.
-- **Structured lookups**: Use `mnemosyne_shared_get(key=...)` for keyed revisions, `mnemosyne_recall_canonical` for canonical slots, and `mnemosyne_triple_query` / `mnemosyne_graph_query` for knowledge graph queries.
+- **Structured lookups**: Use `mnemosyne_shared_get(key=...)` for keyed revisions, `mnemosyne_recall_canonical` for canonical slots (separate from `mnemosyne_recall`; supports `list_categories=true`, `query` + `category`, `offset`/`has_more` paging, and `include_history=true`), `mnemosyne_move_canonical` for atomic category/name renames, `mnemosyne_diagnose` to check resolved `canonical.owner_id` and slot counts, and `mnemosyne_triple_query` / `mnemosyne_graph_query` for knowledge graph queries.
 - **Query phrasing**: In hybrid recall, prefer space-separated technical keywords, identifiers, service names, or hostnames rather than particle-heavy full sentences.
 - **Identifiers & `metadata`**: `metadata` is payload-only (NOT embedded or FTS-indexed). Always include searchable identifiers—commit SHAs, SHA-256 hashes, UUIDs, URLs, ticket IDs—directly inside `content` (and optionally in `canonical` / `triples` when querying a single current value).
 
@@ -33,4 +33,4 @@ This Mnemosyne MCP server serves persistent cross-session and cross-agent memory
 - **Mandatory attribution**:
   - On create: append `[written_by: <agent> @ YYYY-MM-DD]` to `content` and pass `metadata={"written_by": "<agent>"}`.
   - On update (`mnemosyne_update`): fetch the current memory first, preserve the existing `[written_by: ...]` tag, and append `[updated_by: <agent> @ YYYY-MM-DD]`.
-- **Non-destructive policy**: Do not delete (`mnemosyne_forget`, `mnemosyne_shared_forget`, `mnemosyne_forget_canonical`) memories written by another agent without explicit user approval; prefer `mnemosyne_update` or a superseding revision.
+- **Non-destructive policy**: Do not delete (`mnemosyne_forget`, `mnemosyne_shared_forget`, `mnemosyne_forget_canonical`) or overwrite (`mnemosyne_move_canonical(overwrite=true)`) memories written by another agent without explicit user approval; prefer `mnemosyne_update` or a superseding revision.

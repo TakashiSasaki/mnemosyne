@@ -103,7 +103,7 @@ const (
 		"- Unified shared tools: mnemosyne_shared_* tools are unified into the 'default' bank. Prefer mnemosyne_remember / mnemosyne_recall (or mnemosyne_recall_full) for normal memories; use mnemosyne_shared_remember(key=...) when you need key-based idempotent revisions.\n" +
 		"- Inflow routes & extraction guidance:\n" +
 		"  1) Working memory (mnemosyne_remember / mnemosyne_shared_remember): durable notes, findings, handoffs, and preferences. Background regex extraction rarely extracts Japanese facts/triples; pass extract=True (LLM extraction) for high-value decisions/relationships, and leave extract=False for routine logs to save latency/cost.\n" +
-		"  2) Direct structured facts (zero-LLM, deterministic): mnemosyne_remember_canonical for single-value constant/identity slots; mnemosyne_triple_add for temporal (subject, predicate, object) graph edges.\n" +
+		"  2) Direct structured facts (zero-LLM, deterministic): mnemosyne_remember_canonical / mnemosyne_recall_canonical / mnemosyne_move_canonical for single-value constant/identity slots (separate from mnemosyne_recall; use mnemosyne_diagnose to verify canonical.owner_id); mnemosyne_triple_add for temporal (subject, predicate, object) graph edges.\n" +
 		"  3) Ephemeral notes: mnemosyne_scratchpad_write for temporary session-only scratch notes.\n" +
 		"- Identifiers & metadata: Metadata is NOT indexed for search; always include searchable IDs, commit SHAs, hashes, and URLs inside 'content'.\n" +
 		"- Attribution: Include [written_by: <agent> @ YYYY-MM-DD] (or [updated_by: ...]) in content and metadata.written_by on writes.\n" +
@@ -199,6 +199,14 @@ func adjustToolDefinition(tool *mcp.Tool, lim behaviorLimits) {
 		if lim.MaxWriteChars > 0 {
 			tool.Description = strings.TrimSpace(tool.Description) +
 				fmt.Sprintf(" Note: Canonical body is capped at <= %d characters.", lim.MaxWriteChars)
+		}
+	case "mnemosyne_recall_canonical", "mnemosyne_forget_canonical", "mnemosyne_move_canonical":
+		if lim.UnifySharedToDefault {
+			tool.Description = strings.ReplaceAll(tool.Description, "This operation is private to that owner.", "Operates in the active bank (shared 'default' bank by default).")
+			if !strings.Contains(tool.Description, "default' bank") {
+				tool.Description = strings.TrimSpace(tool.Description) +
+					" Note: Operates in the active bank (shared 'default' bank by default)."
+			}
 		}
 	case "mnemosyne_stats":
 		tool.Description = strings.TrimSpace(tool.Description) +
@@ -792,6 +800,13 @@ func postprocessToolCall(ctx context.Context, b *Bridge, toolName string, rawArg
 		if st, _ := payload["status"].(string); st == "created" || st == "unchanged" || st == "updated" || st == "stored" {
 			payload["ok"] = true
 			payload["stored"] = true
+			modified = true
+		}
+
+	case "mnemosyne_move_canonical":
+		if st, _ := payload["status"].(string); st == "moved" || st == "unchanged" {
+			payload["ok"] = true
+			payload["stored"] = st == "moved"
 			modified = true
 		}
 

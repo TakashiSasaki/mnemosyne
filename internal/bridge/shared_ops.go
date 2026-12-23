@@ -1461,6 +1461,7 @@ func classifyUpstreamErrorCode(errMsg string) string {
 func isMutationTool(toolName string) bool {
 	switch toolName {
 	case "mnemosyne_remember", "mnemosyne_shared_remember", "mnemosyne_remember_canonical",
+		"mnemosyne_move_canonical", "mnemosyne_forget_canonical",
 		"mnemosyne_remember_media", "mnemosyne_update", "mnemosyne_validate", "mnemosyne_batch",
 		"mnemosyne_scratchpad_write", "mnemosyne_triple_add", "mnemosyne_graph_link", "mnemosyne_import":
 		return true

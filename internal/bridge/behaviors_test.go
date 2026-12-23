@@ -897,3 +897,60 @@ func TestResolveConfinedExportPath(t *testing.T) {
 		t.Fatal("expected non-.json path to be rejected")
 	}
 }
+
+func TestCanonicalOpsBridge(t *testing.T) {
+	if !isMutationTool("mnemosyne_move_canonical") {
+		t.Fatal("expected mnemosyne_move_canonical to be classified as a mutation tool")
+	}
+	if !isMutationTool("mnemosyne_forget_canonical") {
+		t.Fatal("expected mnemosyne_forget_canonical to be classified as a mutation tool")
+	}
+
+	lim := behaviorLimits{UnifySharedToDefault: true, MaxWriteChars: 65000}
+	for _, name := range []string{"mnemosyne_recall_canonical", "mnemosyne_forget_canonical", "mnemosyne_move_canonical"} {
+		tool := &mcp.Tool{Name: name, Description: "This operation is private to that owner."}
+		adjustToolDefinition(tool, lim)
+		if !strings.Contains(tool.Description, "default' bank") {
+			t.Fatalf("expected unified default bank description for %s, got %q", name, tool.Description)
+		}
+	}
+
+	// Success normalization for move_canonical
+	resMoved := &mcp.CallToolResult{
+		Content: []mcp.Content{&mcp.TextContent{Text: `{"status":"moved","owner_id":"default","bank":"default","version":2,"moved_rows":2,"store":"canonical"}`}},
+	}
+	postprocessToolCall(context.Background(), nil, "mnemosyne_move_canonical", nil, preprocessState{}, resMoved)
+	var moved map[string]any
+	if err := json.Unmarshal([]byte(resMoved.Content[0].(*mcp.TextContent).Text), &moved); err != nil {
+		t.Fatalf("unmarshal moved result: %v", err)
+	}
+	if resMoved.IsError || moved["ok"] != true || moved["stored"] != true {
+		t.Fatalf("unexpected moved normalization: isError=%v payload=%#v", resMoved.IsError, moved)
+	}
+
+	// Unchanged normalization for move_canonical
+	resUnchanged := &mcp.CallToolResult{
+		Content: []mcp.Content{&mcp.TextContent{Text: `{"status":"unchanged","owner_id":"default","bank":"default","version":1,"moved_rows":0,"store":"canonical"}`}},
+	}
+	postprocessToolCall(context.Background(), nil, "mnemosyne_move_canonical", nil, preprocessState{}, resUnchanged)
+	var unchanged map[string]any
+	if err := json.Unmarshal([]byte(resUnchanged.Content[0].(*mcp.TextContent).Text), &unchanged); err != nil {
+		t.Fatalf("unmarshal unchanged result: %v", err)
+	}
+	if resUnchanged.IsError || unchanged["ok"] != true || unchanged["stored"] != false {
+		t.Fatalf("unexpected unchanged normalization: isError=%v payload=%#v", resUnchanged.IsError, unchanged)
+	}
+
+	// Conflict error preserves SLOT_CONFLICT and sets isError=true, stored=false
+	resConflict := &mcp.CallToolResult{
+		Content: []mcp.Content{&mcp.TextContent{Text: `{"error":"target canonical slot already exists: (dst, k)","error_code":"SLOT_CONFLICT","owner_id":"default","bank":"default","store":"canonical"}`}},
+	}
+	postprocessToolCall(context.Background(), nil, "mnemosyne_move_canonical", nil, preprocessState{}, resConflict)
+	var conflict map[string]any
+	if err := json.Unmarshal([]byte(resConflict.Content[0].(*mcp.TextContent).Text), &conflict); err != nil {
+		t.Fatalf("unmarshal conflict result: %v", err)
+	}
+	if !resConflict.IsError || conflict["ok"] != false || conflict["stored"] != false || conflict["error_code"] != "SLOT_CONFLICT" {
+		t.Fatalf("unexpected conflict normalization: isError=%v payload=%#v", resConflict.IsError, conflict)
+	}
+}
