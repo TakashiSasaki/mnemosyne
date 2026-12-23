@@ -13,13 +13,15 @@ This Mnemosyne MCP server serves persistent cross-session and cross-agent memory
 1. **Working Memory (`mnemosyne_remember`, `mnemosyne_shared_remember`, `mnemosyne_batch`)**:
    - Use for durable facts, findings, preferences, handoffs, and troubleshooting notes.
    - **When to use `extract=True` (LLM extraction)**: Default background regex extraction (`extract=False`) mainly captures dates/versions and simple English SVO patterns; it rarely extracts structured facts or triples from Japanese prose. Pass `extract=True` on high-value decisions, architecture facts, or relationships you want in the knowledge graph (`triples`), and keep `extract=False` for routine work logs to avoid extra LLM latency and cost.
-   - Pass `key="<stable-key>"` to `mnemosyne_shared_remember` for idempotent single-active-revision rules (`expected_version` / `expected_memory_id` for optimistic concurrency).
+   - Pass `key="<stable-key>"` to `mnemosyne_shared_remember` for idempotent single-active-revision rules (`expected_version` / `expected_memory_id` for optimistic concurrency). Keyed records are auto-pinned (`pinned=1`, exempt from `mnemosyne_sleep` and TTL/size trimming); unkeyed `mnemosyne_shared_remember` intentionally remains `pinned=0` (eligible for normal `sleep`). Because updating a key replaces `memory_id`, avoid linking `mnemosyne_graph_link` edges to keyed shared memories.
    - Set `veracity` accurately (`stated` for user assertions, `tool` for verified tool/command output, `inferred` for derived conclusions).
 2. **Direct Structured Facts (Deterministic, Zero-LLM)**:
-   - `mnemosyne_remember_canonical`: Single-source-of-truth identity/constant `(category, name)` slots that must not contradict themselves over time (does not decay or get compressed by `sleep`, and is NOT searched by `mnemosyne_recall` / `mnemosyne_recall_full`). Use `mnemosyne_move_canonical` (not remember+forget) to change a slot's category or name atomically while preserving history.
+   - `mnemosyne_remember_canonical`: Single-source-of-truth identity/constant `(category, name)` slots (recommended for server specs and durable invariants: lives entirely in `mnemosyne.db`, included in JSON export v1.3, does not decay or get touched by `sleep`, and is NOT searched by `mnemosyne_recall` / `mnemosyne_recall_full`). Use `mnemosyne_move_canonical` (not remember+forget) to change a slot's category or name atomically while preserving history.
    - `mnemosyne_triple_add`: Temporal `(subject, predicate, object)` knowledge-graph edges with `valid_from` / `valid_until` and optional `source` provenance label.
 3. **Ephemeral Scratchpad (`mnemosyne_scratchpad_write`)**:
    - Temporary session-only working notes not intended for long-term consolidation.
+4. **Backup Scope Note**:
+   - `mnemosyne_export` (JSON v1.3) includes `working_memory`, `episodic_memory`, `triples`, and `canonical_facts`, but does NOT include bridge-managed `bridge_shared_keys.db` (key slots/history). Use the host's coordinated snapshot (`mnemosyne-snapshot.service` / `host_snapshot`) for full backups.
 
 ## 3. Querying Memories & Recording Identifiers
 

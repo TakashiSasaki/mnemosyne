@@ -118,7 +118,7 @@ func adjustToolDefinition(tool *mcp.Tool, lim behaviorLimits) {
 	switch tool.Name {
 	case "mnemosyne_shared_remember":
 		if lim.UnifySharedToDefault {
-			tool.Description = "Store a shared memory in the unified 'default' bank, with optional 'key'-based idempotent revisions (revision_status: 'created' | 'unchanged' | 'updated') and optimistic concurrency ('expected_version' / 'expected_memory_id'). Prefer mnemosyne_remember for normal memories; use mnemosyne_shared_remember when you need 'key'-based upserts or a 'Surface <kind>: ' prefix."
+			tool.Description = "Store a shared memory in the unified 'default' bank, with optional 'key'-based idempotent revisions (revision_status: 'created' | 'unchanged' | 'updated') and optimistic concurrency ('expected_version' / 'expected_memory_id'). Keyed records are auto-pinned (pinned=1, exempt from mnemosyne_sleep consolidation and TTL/size trimming). Note: updating a key replaces memory_id (retiring the old row), so avoid targeting keyed shared memories with mnemosyne_graph_link; for single-DB single-source-of-truth specs (e.g. server configs) consider mnemosyne_remember_canonical. Prefer mnemosyne_remember for normal memories; use mnemosyne_shared_remember when you need 'key'-based upserts or a 'Surface <kind>: ' prefix."
 			if lim.MaxSharedWriteChars > 0 {
 				tool.Description += fmt.Sprintf(" Note: Effective content is limited to <= %d characters (including the 'Surface <kind>: ' prefix); over-length or invalid writes return isError=true with machine-readable error_code. Read back in one call via mnemosyne_shared_get (by memory_id or key).", lim.MaxSharedWriteChars)
 			}
@@ -165,6 +165,8 @@ func adjustToolDefinition(tool *mcp.Tool, lim behaviorLimits) {
 			tool.Description = strings.TrimSpace(tool.Description) +
 				fmt.Sprintf(" Security: output_path is confined to .json files inside %s (bare filenames like 'backup.json' are placed inside that directory; path traversal outside it is rejected).", lim.ExportDir)
 		}
+		tool.Description = strings.TrimSpace(tool.Description) +
+			" Note: JSON export (schema v1.3) includes canonical_facts, but does NOT include bridge-managed shared key slots/history (bridge_shared_keys.db); use host_snapshot for coordinated full backups."
 	case "mnemosyne_import":
 		if lim.ExportDir != "" {
 			tool.Description = strings.TrimSpace(tool.Description) +
