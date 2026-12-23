@@ -14,6 +14,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode"
 	"unicode/utf8"
 
 	_ "modernc.org/sqlite"
@@ -225,6 +226,33 @@ func splitSurfacePrefix(surfaceContent string) (kind string, body string) {
 	return "meta", trimmed
 }
 
+// splitSurfacePrefixExact splits surfaceContent into (kind, prefix, body) such that
+// prefix + body == surfaceContent holds identically for all inputs.
+func splitSurfacePrefixExact(surfaceContent string) (kind string, prefix string, body string) {
+	trimmedLeft := strings.TrimLeftFunc(surfaceContent, unicode.IsSpace)
+	leadingLen := len(surfaceContent) - len(trimmedLeft)
+	lower := strings.ToLower(trimmedLeft)
+	prefixes := []struct {
+		prefix string
+		kind   string
+	}{
+		{"surface meta:", "meta"},
+		{"surface preference:", "preference"},
+		{"surface correction:", "correction"},
+		{"surface identity:", "identity"},
+		{"surface fact:", "fact"},
+	}
+	for _, p := range prefixes {
+		if strings.HasPrefix(lower, p.prefix) {
+			afterPrefix := trimmedLeft[len(p.prefix):]
+			trimmedBody := strings.TrimLeftFunc(afterPrefix, unicode.IsSpace)
+			prefixLen := leadingLen + len(p.prefix) + (len(afterPrefix) - len(trimmedBody))
+			return p.kind, surfaceContent[:prefixLen], surfaceContent[prefixLen:]
+		}
+	}
+	return "meta", surfaceContent[:leadingLen], surfaceContent[leadingLen:]
+}
+
 func openReadOnlySQLite(dbPath string) (*sql.DB, error) {
 	if dbPath == "" {
 		return nil, os.ErrNotExist
@@ -364,7 +392,7 @@ func (s *sharedStore) hasActiveMemoryID(ctx context.Context, memoryID string) (e
 }
 
 func formatSurfaceMemoryMap(row *rawSurfaceRow, slot *sharedKeySlot) map[string]any {
-	derivedKind, body := splitSurfacePrefix(row.Content)
+	derivedKind, prefix, body := splitSurfacePrefixExact(row.Content)
 	var metaParsed map[string]any
 	if row.MetadataJSON != "" {
 		dec := json.NewDecoder(strings.NewReader(row.MetadataJSON))
@@ -401,6 +429,7 @@ func formatSurfaceMemoryMap(row *rawSurfaceRow, slot *sharedKeySlot) map[string]
 	mem := map[string]any{
 		"id":             row.ID,
 		"content":        row.Content,
+		"prefix":         prefix,
 		"body":           body,
 		"kind":           derivedKind,
 		"source":         row.Source,
@@ -451,6 +480,11 @@ func formatSurfaceMemoryMap(row *rawSurfaceRow, slot *sharedKeySlot) map[string]
 }
 
 func formatSlotFallbackMemoryMap(slot *sharedKeySlot) map[string]any {
+	prefix := ""
+	body := slot.Body
+	if slot.Content != "" {
+		_, prefix, body = splitSurfacePrefixExact(slot.Content)
+	}
 	var metaParsed map[string]any
 	if slot.MetadataJSON != "" {
 		dec := json.NewDecoder(strings.NewReader(slot.MetadataJSON))
@@ -462,7 +496,8 @@ func formatSlotFallbackMemoryMap(slot *sharedKeySlot) map[string]any {
 		"key":            slot.Key,
 		"version":        slot.Version,
 		"content":        slot.Content,
-		"body":           slot.Body,
+		"prefix":         prefix,
+		"body":           body,
 		"kind":           slot.Kind,
 		"source":         "surface_manual",
 		"timestamp":      slot.UpdatedAt,
@@ -737,10 +772,10 @@ func (s *sharedStore) retireByMemoryID(ctx context.Context, memoryID string) {
 }
 
 func (s *sharedStore) loadKeyHistory(ctx context.Context, key string) ([]map[string]any, error) {
-	return s.loadKeyHistoryWithRedaction(ctx, key, false)
+	return s.loadKeyHistoryWithOptions(ctx, key, false, true)
 }
 
-func (s *sharedStore) loadKeyHistoryWithRedaction(ctx context.Context, key string, redactForgotten bool) ([]map[string]any, error) {
+func (s *sharedStore) loadKeyHistoryWithOptions(ctx context.Context, key string, redactForgotten bool, includeContent bool) ([]map[string]any, error) {
 	if s.keysDB == nil {
 		return nil, nil
 	}
@@ -782,8 +817,12 @@ func (s *sharedStore) loadKeyHistoryWithRedaction(ctx context.Context, key strin
 		if redactForgotten && supAt.Valid && !supVer.Valid && !supMem.Valid {
 			entry["forgotten"] = true
 		} else {
-			entry["content"] = h.Content
-			entry["body"] = h.Body
+			_, prefix, body := splitSurfacePrefixExact(h.Content)
+			entry["prefix"] = prefix
+			entry["body"] = body
+			if includeContent {
+				entry["content"] = h.Content
+			}
 			entry["metadata"] = h.MetadataJSON
 		}
 		if supAt.Valid {
@@ -801,7 +840,7 @@ func (s *sharedStore) loadKeyHistoryWithRedaction(ctx context.Context, key strin
 }
 
 // getByID performs a pure read lookup strictly against the shared surface store.
-func (s *sharedStore) getByID(ctx context.Context, memoryID string, includeHistory bool) (map[string]any, error) {
+func (s *sharedStore) getByID(ctx context.Context, memoryID string, includeHistory bool, includeContent bool) (map[string]any, error) {
 	memoryID = strings.TrimSpace(memoryID)
 	slot, _ := s.getSlotByMemoryID(ctx, memoryID)
 	row, hasDB, err := s.querySurfaceRowByID(ctx, memoryID)
@@ -812,6 +851,9 @@ func (s *sharedStore) getByID(ctx context.Context, memoryID string, includeHisto
 	sharedDB := s.getSharedDBPath()
 	if row != nil && row.Active {
 		mem := formatSurfaceMemoryMap(row, slot)
+		if !includeContent {
+			delete(mem, "content")
+		}
 		resp := map[string]any{
 			"status":    "ok",
 			"ok":        true,
@@ -827,7 +869,7 @@ func (s *sharedStore) getByID(ctx context.Context, memoryID string, includeHisto
 			resp["key"] = slot.Key
 			resp["version"] = slot.Version
 			if includeHistory {
-				if hist, hErr := s.loadKeyHistory(ctx, slot.Key); hErr == nil {
+				if hist, hErr := s.loadKeyHistoryWithOptions(ctx, slot.Key, false, includeContent); hErr == nil {
 					resp["history"] = hist
 				}
 			}
@@ -838,6 +880,9 @@ func (s *sharedStore) getByID(ctx context.Context, memoryID string, includeHisto
 	// Support mock unit tests where no disk shared SQLite DB exists, serving from slot state.
 	if !hasDB && slot != nil {
 		mem := formatSlotFallbackMemoryMap(slot)
+		if !includeContent {
+			delete(mem, "content")
+		}
 		resp := map[string]any{
 			"status":    "ok",
 			"ok":        true,
@@ -849,7 +894,7 @@ func (s *sharedStore) getByID(ctx context.Context, memoryID string, includeHisto
 			"memory":    mem,
 		}
 		if includeHistory {
-			if hist, hErr := s.loadKeyHistory(ctx, slot.Key); hErr == nil {
+			if hist, hErr := s.loadKeyHistoryWithOptions(ctx, slot.Key, false, includeContent); hErr == nil {
 				resp["history"] = hist
 			}
 		}
@@ -898,16 +943,21 @@ func (s *sharedStore) getByID(ctx context.Context, memoryID string, includeHisto
 				resp["shared_db"] = sharedDB
 			}
 			if includeHistory {
-				resp["historical_memory"] = map[string]any{
+				_, histPrefix, histParsedBody := splitSurfacePrefixExact(histContent)
+				histMem := map[string]any{
 					"id":         memoryID,
 					"key":        histKey,
 					"version":    histVer,
 					"kind":       histKind,
-					"content":    histContent,
-					"body":       histBody,
+					"prefix":     histPrefix,
+					"body":       histParsedBody,
 					"created_at": histCreated,
 					"active":     false,
 				}
+				if includeContent {
+					histMem["content"] = histContent
+				}
+				resp["historical_memory"] = histMem
 			}
 			return resp, nil
 		}
@@ -946,7 +996,7 @@ func (s *sharedStore) getByID(ctx context.Context, memoryID string, includeHisto
 }
 
 // getByKey looks up the single current revision for a logical shared key.
-func (s *sharedStore) getByKey(ctx context.Context, key string, includeHistory bool) (map[string]any, error) {
+func (s *sharedStore) getByKey(ctx context.Context, key string, includeHistory bool, includeContent bool) (map[string]any, error) {
 	key = strings.TrimSpace(key)
 	slot, err := s.getSlotByKey(ctx, key)
 	if err != nil {
@@ -969,6 +1019,9 @@ func (s *sharedStore) getByKey(ctx context.Context, key string, includeHistory b
 			} else {
 				mem = formatSlotFallbackMemoryMap(slot)
 			}
+			if !includeContent {
+				delete(mem, "content")
+			}
 			resp := map[string]any{
 				"status":    "ok",
 				"ok":        true,
@@ -983,7 +1036,7 @@ func (s *sharedStore) getByKey(ctx context.Context, key string, includeHistory b
 				resp["shared_db"] = sharedDB
 			}
 			if includeHistory {
-				if hist, hErr := s.loadKeyHistory(ctx, key); hErr == nil {
+				if hist, hErr := s.loadKeyHistoryWithOptions(ctx, key, false, includeContent); hErr == nil {
 					resp["history"] = hist
 				}
 			}
@@ -1002,7 +1055,7 @@ func (s *sharedStore) getByKey(ctx context.Context, key string, includeHistory b
 		resp["shared_db"] = sharedDB
 	}
 	if includeHistory {
-		if hist, hErr := s.loadKeyHistory(ctx, key); hErr == nil && len(hist) > 0 {
+		if hist, hErr := s.loadKeyHistoryWithOptions(ctx, key, false, includeContent); hErr == nil && len(hist) > 0 {
 			resp["history"] = hist
 		}
 	}

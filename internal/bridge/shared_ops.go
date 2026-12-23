@@ -67,7 +67,8 @@ func buildSharedGetTool(lim behaviorLimits) *mcp.Tool {
 		desc = "Retrieve a single memory in one call by its logical 'key' (from mnemosyne_shared_remember) or by its memory_id from the unified 'default' bank. Pure read with no side effects."
 		title = "Get Memory by Key or ID"
 	}
-	desc += ` Entry-point keys: "guide:mnemosyne:usage" (host memory guide) and "policy:canonical:registry" (CanonicalStore category registry and schemas).`
+	desc += ` Entry-point keys: "guide:mnemosyne:usage" (host memory guide) and "policy:canonical:registry" (CanonicalStore category registry and schemas). ` +
+		`By default, keyed/shared responses return memory.body and memory.prefix while omitting memory.content (and history content) to avoid duplication; pass include_content=true if raw prefixed content is needed.`
 	schema := json.RawMessage(fmt.Sprintf(`{
   "type": "object",
   "properties": {
@@ -83,6 +84,11 @@ func buildSharedGetTool(lim behaviorLimits) *mcp.Tool {
       "type": "boolean",
       "default": false,
       "description": "If true, include superseded revisions when looking up a keyed memory."
+    },
+    "include_content": {
+      "type": "boolean",
+      "default": false,
+      "description": "If true, include the raw prefixed content field in memory (and non-forgotten history entries). Defaults to false to avoid duplicating body."
     }
   }
 }`, memIDDesc))
@@ -287,6 +293,18 @@ func parseStrictStringArg(args map[string]any, field string) (val string, presen
 	return s, true, true
 }
 
+func parseStrictBoolArg(args map[string]any, field string, def bool) (val bool, present bool, validType bool) {
+	raw, exists := args[field]
+	if !exists || raw == nil {
+		return def, false, true
+	}
+	b, ok := raw.(bool)
+	if !ok {
+		return false, true, false
+	}
+	return b, true, true
+}
+
 func parseImportanceArg(args map[string]any, def float64) (float64, *mcp.CallToolResult, string) {
 	raw, exists := args["importance"]
 	if !exists || raw == nil {
@@ -403,6 +421,12 @@ func (b *Bridge) callSharedGet(ctx context.Context, req *mcp.CallToolRequest) (*
 	memID = strings.TrimSpace(memID)
 	keyVal = strings.TrimSpace(keyVal)
 	includeHistory, _ := args["include_history"].(bool)
+	includeContent, _, includeContentOK := parseStrictBoolArg(args, "include_content", false)
+	if !includeContentOK {
+		tracker.outcome = "rejected_precheck"
+		return structuredRejectionResult("mnemosyne_shared_get", "error", "INVALID_ARGUMENT", "include_content",
+			"include_content must be a boolean", false, nil), nil
+	}
 
 	if memID == "" && keyVal == "" {
 		tracker.outcome = "rejected_precheck"
@@ -438,7 +462,7 @@ func (b *Bridge) callSharedGet(ctx context.Context, req *mcp.CallToolRequest) (*
 	}
 
 	if b.unifySharedToDefault && keyVal != "" {
-		res, oc, err := b.callUnifiedGetByKey(ctx, "mnemosyne_shared_get", keyVal, includeHistory, req.Params.Meta)
+		res, oc, err := b.callUnifiedGetByKey(ctx, "mnemosyne_shared_get", keyVal, includeHistory, includeContent, req.Params.Meta)
 		if oc != "" {
 			tracker.outcome = oc
 		}
@@ -460,9 +484,9 @@ func (b *Bridge) callSharedGet(ctx context.Context, req *mcp.CallToolRequest) (*
 		err     error
 	)
 	if keyVal != "" {
-		payload, err = b.sharedStore.getByKey(ctx, keyVal, includeHistory)
+		payload, err = b.sharedStore.getByKey(ctx, keyVal, includeHistory, includeContent)
 	} else {
-		payload, err = b.sharedStore.getByID(ctx, memID, includeHistory)
+		payload, err = b.sharedStore.getByID(ctx, memID, includeHistory, includeContent)
 	}
 	if err != nil {
 		tracker.outcome = "tool_error"
@@ -563,7 +587,7 @@ func (b *Bridge) interceptGetIfShared(ctx context.Context, req *mcp.CallToolRequ
 	}
 
 	if b.unifySharedToDefault && keyVal != "" {
-		res, oc, err := b.callUnifiedGetByKey(ctx, "mnemosyne_get", keyVal, includeHistory, req.Params.Meta)
+		res, oc, err := b.callUnifiedGetByKey(ctx, "mnemosyne_get", keyVal, includeHistory, true, req.Params.Meta)
 		if err == nil && res != nil && !res.IsError && deprecatedBankAlias && len(res.Content) == 1 {
 			if tc, ok := res.Content[0].(*mcp.TextContent); ok {
 				if payload, ok := decodeSingleJSONObjectBytes([]byte(tc.Text)); ok {
@@ -589,9 +613,9 @@ func (b *Bridge) interceptGetIfShared(ctx context.Context, req *mcp.CallToolRequ
 		err     error
 	)
 	if keyVal != "" {
-		payload, err = b.sharedStore.getByKey(ctx, keyVal, includeHistory)
+		payload, err = b.sharedStore.getByKey(ctx, keyVal, includeHistory, true)
 	} else {
-		payload, err = b.sharedStore.getByID(ctx, memID, includeHistory)
+		payload, err = b.sharedStore.getByID(ctx, memID, includeHistory, true)
 	}
 	if err != nil {
 		return structuredRejectionResult("mnemosyne_get", "error", "SHARED_READ_FAILED", "",
@@ -1654,7 +1678,7 @@ func formatVerifiedUnifiedMemoryMap(slot *sharedKeySlot, v unifiedSlotVerificati
 		mem[k] = val
 	}
 	gotContent, _ := mem["content"].(string)
-	derivedKind, body := splitSurfacePrefix(gotContent)
+	derivedKind, prefix, body := splitSurfacePrefixExact(gotContent)
 	if v.metaMap != nil {
 		if k, ok := v.metaMap["surface_kind"].(string); ok && strings.TrimSpace(k) != "" {
 			derivedKind = strings.TrimSpace(k)
@@ -1703,6 +1727,7 @@ func formatVerifiedUnifiedMemoryMap(slot *sharedKeySlot, v unifiedSlotVerificati
 	mem["id"] = slot.CurrentMemoryID
 	mem["key"] = slot.Key
 	mem["version"] = slot.Version
+	mem["prefix"] = prefix
 	mem["body"] = body
 	mem["kind"] = derivedKind
 	mem["store"] = "default"
@@ -1730,7 +1755,7 @@ func formatVerifiedUnifiedMemoryMap(slot *sharedKeySlot, v unifiedSlotVerificati
 
 // callUnifiedGetByKey handles key lookups for both mnemosyne_shared_get and intercepted mnemosyne_get
 // in --unify-shared-to-default mode without mutating the key index on read.
-func (b *Bridge) callUnifiedGetByKey(ctx context.Context, toolName, key string, includeHistory bool, meta mcp.Meta) (*mcp.CallToolResult, string, error) {
+func (b *Bridge) callUnifiedGetByKey(ctx context.Context, toolName, key string, includeHistory bool, includeContent bool, meta mcp.Meta) (*mcp.CallToolResult, string, error) {
 	if b.sharedStore == nil {
 		return structuredRejectionResult(toolName, "error", "SHARED_STORE_UNAVAILABLE", "",
 			"shared surface store is not configured", false, nil), "tool_error", nil
@@ -1788,6 +1813,10 @@ func (b *Bridge) callUnifiedGetByKey(ctx context.Context, toolName, key string, 
 		}
 		return structuredRejectionResult(toolName, "conflict", "STALE_SLOT_CONFLICT", "", msg, false, extra), "tool_error", nil
 	default:
+		mem := formatVerifiedUnifiedMemoryMap(slot, v)
+		if !includeContent {
+			delete(mem, "content")
+		}
 		resp := map[string]any{
 			"status":             "ok",
 			"ok":                 true,
@@ -1798,10 +1827,10 @@ func (b *Bridge) callUnifiedGetByKey(ctx context.Context, toolName, key string, 
 			"key":                slot.Key,
 			"version":            slot.Version,
 			"memory_id":          slot.CurrentMemoryID,
-			"memory":             formatVerifiedUnifiedMemoryMap(slot, v),
+			"memory":             mem,
 		}
 		if includeHistory {
-			if hist, hErr := b.sharedStore.loadKeyHistoryWithRedaction(ctx, key, true); hErr == nil {
+			if hist, hErr := b.sharedStore.loadKeyHistoryWithOptions(ctx, key, true, includeContent); hErr == nil {
 				resp["history"] = hist
 			}
 		}
