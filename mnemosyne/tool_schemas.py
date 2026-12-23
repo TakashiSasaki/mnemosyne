@@ -399,13 +399,18 @@ TRIPLE_QUERY_SCHEMA = {
 REMEMBER_CANONICAL_SCHEMA = {
     "name": "mnemosyne_remember_canonical",
     "description": (
-        "Store a CANONICAL (single-source-of-truth) self-fact for the current "
-        "profile. Each (category, name) slot holds exactly one current value: "
-        "restating the same body is a no-op, and a new body supersedes the old "
-        "one (kept as history). Use for stable identity cards — name, voice, "
-        "stable preferences, relationships — that must not contradict themselves "
-        "over time. Scoped privately to this profile. For relational facts use "
-        "mnemosyne_triple_add; for episodic recall use mnemosyne_remember."
+        "Store a CANONICAL (single-source-of-truth) self-fact for the resolved "
+        "owner (MNEMOSYNE_DEFAULT_OWNER, default 'default') in the selected bank. "
+        "Each (category, name) slot holds exactly one current value: restating "
+        "the same body is a no-op, and a new body supersedes the old one (kept "
+        "as history). Use for stable identity cards — name, voice, stable "
+        "preferences, relationships — that must not contradict themselves over "
+        "time. Stored separately from working/episodic memory (not returned by "
+        "mnemosyne_recall; query with mnemosyne_recall_canonical). To rename or "
+        "change a slot's category atomically, use mnemosyne_move_canonical "
+        "instead of creating a new slot and forgetting the old one. Scoped "
+        "privately to this profile. For relational facts use mnemosyne_triple_add; "
+        "for episodic recall use mnemosyne_remember."
     ),
     "parameters": {
         "type": "object",
@@ -413,7 +418,7 @@ REMEMBER_CANONICAL_SCHEMA = {
             "category": {"type": "string", "description": "Slot group, e.g. 'identity', 'voice', 'preference'"},
             "name": {"type": "string", "description": "Slot key within the category, e.g. 'name', 'pronouns'"},
             "body": {"type": "string", "description": "The authoritative free-text value for this slot"},
-            "source": {"type": "string", "description": "Optional provenance label", "default": ""},
+            "source": {"type": "string", "description": "Optional provenance label (also used as writer_id when unauthenticated)", "default": ""},
             "confidence": {"type": "number", "description": "Optional 0..1 confidence", "default": 1.0},
         },
         "required": ["category", "name", "body"],
@@ -423,20 +428,32 @@ REMEMBER_CANONICAL_SCHEMA = {
 RECALL_CANONICAL_SCHEMA = {
     "name": "mnemosyne_recall_canonical",
     "description": (
-        "Read CANONICAL self-facts for the current profile. With category+name: "
-        "return the single authoritative value for that slot. With category "
-        "only: list that category's slots. With query: substring-search the "
-        "profile's canonical values. With nothing: list all canonical slots. "
-        "Set include_history=true to also return superseded versions of a slot."
+        "Read CANONICAL self-facts for the resolved owner in the selected bank "
+        "(separate from working/episodic recall in mnemosyne_recall). Mode "
+        "precedence: (1) list_categories=true enumerates distinct categories "
+        "with {category, current_count, retired_count, total_count} (ignores "
+        "query/category/name/limit/offset); (2) non-empty query runs literal "
+        "substring search across body, name, and category (LIKE wildcards "
+        "escaped; ASCII case-insensitive; Japanese substrings supported; "
+        "optional category filter; ignores name and include_history); "
+        "(3) category+name returns the single current slot (or version history "
+        "when include_history=true); (4) otherwise lists current slots "
+        "(optionally filtered by category; passing name alone without category "
+        "is ignored — use query instead). List/search/history modes return "
+        "total_count, offset, limit, has_more, and next_offset. Use "
+        "mnemosyne_diagnose to verify the resolved canonical owner_id and counts."
     ),
     "parameters": {
         "type": "object",
         "properties": {
-            "category": {"type": "string", "default": ""},
-            "name": {"type": "string", "default": ""},
-            "query": {"type": "string", "description": "Substring search across the profile's canonical values", "default": ""},
-            "include_history": {"type": "boolean", "description": "Include superseded versions (requires category+name)", "default": False},
-            "limit": {"type": "integer", "description": "Max results for query/list modes", "default": 10},
+            "category": {"type": "string", "description": "Exact category filter (list/search/recall/history modes)", "default": ""},
+            "name": {"type": "string", "description": "Exact slot name (requires category; ignored if category is empty)", "default": ""},
+            "query": {"type": "string", "description": "Literal substring search across body, name, and category (wildcards escaped; optional category filter; current rows only)", "default": ""},
+            "include_history": {"type": "boolean", "description": "Include superseded/retired versions (requires category+name)", "default": False},
+            "list_categories": {"type": "boolean", "description": "Enumerate distinct categories with slot counts", "default": False},
+            "include_retired": {"type": "boolean", "description": "With list_categories=true, also include categories that only have retired rows", "default": False},
+            "limit": {"type": "integer", "description": "Max results per page (defaults to 10 for query mode; omit for all rows in list/history mode)"},
+            "offset": {"type": "integer", "description": "Pagination offset for query/list/history modes", "default": 0},
         },
     },
 }
@@ -446,9 +463,11 @@ FORGET_CANONICAL_SCHEMA = {
     "description": (
         "Retire a CANONICAL self-fact slot for the resolved owner in the selected "
         "local bank. This operation is private to that owner. Stamps valid_until "
-        "on the current row, preserving it as local SQLite history. "
-        "Returns whether a current row was retired. Nothing is deleted. "
-        "Use this to remove a canonical fact (e.g. a stale preference or identity)."
+        "on the current row, preserving it as local SQLite history (inspect via "
+        "mnemosyne_recall_canonical with include_history=true). Returns whether "
+        "a current row was retired. Nothing is deleted. Use this only to remove "
+        "a stale canonical fact; to change a slot's category or name atomically "
+        "with history preserved, use mnemosyne_move_canonical instead."
     ),
     "parameters": {
         "type": "object",
@@ -457,6 +476,33 @@ FORGET_CANONICAL_SCHEMA = {
             "name": {"type": "string", "description": "Slot key within the category, e.g. 'name', 'pronouns'"},
         },
         "required": ["category", "name"],
+    },
+}
+
+MOVE_CANONICAL_SCHEMA = {
+    "name": "mnemosyne_move_canonical",
+    "description": (
+        "Atomically move or rename a CANONICAL self-fact slot (category and/or "
+        "name) for the resolved owner in a single SQLite transaction. Prefer "
+        "this over remember+forget when recategorizing or renaming a slot. "
+        "Returns status='unchanged' if source and destination are identical, "
+        "SLOT_NOT_FOUND if the source has no live row, or SLOT_CONFLICT if the "
+        "target already has a live row and overwrite=false. With overwrite=true, "
+        "the existing target live row is retired as history (never deleted). "
+        "With preserve_history=true (default), all source revisions move to the "
+        "target with versions shifted above any prior target MAX(version)."
+    ),
+    "parameters": {
+        "type": "object",
+        "properties": {
+            "from_category": {"type": "string", "description": "Existing slot category"},
+            "from_name": {"type": "string", "description": "Existing slot name"},
+            "to_category": {"type": "string", "description": "Destination slot category"},
+            "to_name": {"type": "string", "description": "Destination slot name"},
+            "overwrite": {"type": "boolean", "description": "If true, retire an existing live target slot as history instead of failing with SLOT_CONFLICT", "default": False},
+            "preserve_history": {"type": "boolean", "description": "If true, move all historical revisions with versions shifted above prior target history; if false, retire the source row and insert a fresh copy at the target", "default": True},
+        },
+        "required": ["from_category", "from_name", "to_category", "to_name"],
     },
 }
 
@@ -621,7 +667,7 @@ IMPORT_SCHEMA = {
 
 DIAGNOSE_SCHEMA = {
     "name": "mnemosyne_diagnose",
-    "description": "Run PII-safe diagnostics on Mnemosyne installation. Checks dependencies, database state, vector search readiness, and optional vec_working migration coverage. Never includes memory content or API keys.",
+    "description": "Run PII-safe diagnostics on Mnemosyne installation. Checks dependencies, database state, vector search readiness, optional vec_working migration coverage, and resolved canonical scope/counts (canonical.owner_id, canonical.owner_source, current_slots, retired_rows, categories_count). Never includes memory content or API keys.",
     "parameters": {
         "type": "object",
         "properties": {
@@ -944,7 +990,7 @@ ALL_TOOL_SCHEMAS: List[Dict[str, Any]] = [
     SLEEP_SCHEMA, STATS_SCHEMA,
     INVALIDATE_SCHEMA, VALIDATE_SCHEMA, GET_SCHEMA,
     TRIPLE_ADD_SCHEMA, TRIPLE_QUERY_SCHEMA, TRIPLE_END_SCHEMA,
-    REMEMBER_CANONICAL_SCHEMA, RECALL_CANONICAL_SCHEMA, FORGET_CANONICAL_SCHEMA,
+    REMEMBER_CANONICAL_SCHEMA, RECALL_CANONICAL_SCHEMA, FORGET_CANONICAL_SCHEMA, MOVE_CANONICAL_SCHEMA,
     SCRATCHPAD_WRITE_SCHEMA, SCRATCHPAD_READ_SCHEMA, SCRATCHPAD_CLEAR_SCHEMA,
     EXPORT_SCHEMA, UPDATE_SCHEMA, FORGET_SCHEMA, BATCH_SCHEMA, IMPORT_SCHEMA, DIAGNOSE_SCHEMA,
     GRAPH_QUERY_SCHEMA, GRAPH_LINK_SCHEMA,

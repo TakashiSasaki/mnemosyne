@@ -1119,31 +1119,30 @@ def _handle_remember_canonical(arguments: Dict[str, Any]) -> Dict[str, Any]:
         db_path = mem.beam.db_path if hasattr(mem.beam, "db_path") else mem.db_path
         store = CanonicalStore(db_path=db_path, conn=mem.beam.conn)
 
+    from mnemosyne.runtime_context import get_request_token_name
+
     owner_id = _canonical_owner(arguments)
+    source = arguments.get("source", "canonical_tool")
+    writer_id = get_request_token_name() or source or "canonical_tool"
+    writer_home = str(getattr(store, "db_path", "") or "")
     row = store.remember(
         owner_id, category, name, body,
-        source=arguments.get("source", "canonical_tool"),
+        source=source,
         confidence=arguments.get("confidence", 1.0),
+        writer_id=writer_id,
+        writer_home=writer_home,
     )
     if row is None:
-        return {"status": "filtered", "store": "canonical"}
+        return {"status": "filtered", "owner_id": owner_id, "bank": bank, "store": "canonical"}
     status = row.pop("status", "stored")
-    return {"status": status, "owner_id": owner_id, "category": category,
+    return {"status": status, "owner_id": owner_id, "bank": bank, "category": category,
             "name": name, "version": row.get("version"), "store": "canonical"}
 
 
 def _handle_recall_canonical(arguments: Dict[str, Any]) -> Dict[str, Any]:
     """Handle mnemosyne_recall_canonical tool call."""
     from mnemosyne.core.canonical import CanonicalStore
-
-    category = (arguments.get("category") or "").strip()
-    name = (arguments.get("name") or "").strip()
-    query = (arguments.get("query") or "").strip()
-    include_history = bool(arguments.get("include_history", False))
-    try:
-        limit = int(arguments.get("limit", 10))
-    except (TypeError, ValueError):
-        limit = 10
+    from mnemosyne.host_canonical import handle_recall_canonical_request
 
     bank = _resolve_bank(arguments)
     mem = _create_instance(bank=bank)
@@ -1152,45 +1151,7 @@ def _handle_recall_canonical(arguments: Dict[str, Any]) -> Dict[str, Any]:
         db_path = mem.beam.db_path if hasattr(mem.beam, "db_path") else mem.db_path
         store = CanonicalStore(db_path=db_path, conn=mem.beam.conn)
     owner_id = _canonical_owner(arguments)
-
-    if query:
-        results = store.search(owner_id, query, limit=limit, category=category or None)
-        return {"mode": "search", "owner_id": owner_id, "query": query,
-                "category": category or None,
-                "results_count": len(results), "results": results, "store": "canonical"}
-    if category and name:
-        if include_history:
-            results = store.history(owner_id, category, name)
-            return {"mode": "history", "owner_id": owner_id, "category": category,
-                    "name": name, "results_count": len(results),
-                    "results": results, "store": "canonical"}
-        row = store.recall(owner_id, category, name)
-        result = {"mode": "recall", "owner_id": owner_id, "category": category,
-                "name": name, "found": row is not None, "result": row,
-                "store": "canonical"}
-        if row is None:
-            # Diagnostic: check if the row exists under a different owner_id
-            try:
-                conn = store.conn if hasattr(store, "conn") else None
-                if conn is not None:
-                    cur = conn.execute(
-                        "SELECT owner_id FROM canonical_facts "
-                        "WHERE category=? AND name=? AND valid_until IS NULL LIMIT 1",
-                        (category, name),
-                    )
-                    alt = cur.fetchone()
-                    if alt:
-                        result["hint"] = (
-                            f"Row exists under owner_id '{alt[0]}' but you queried "
-                            f"with '{owner_id}'. Set MNEMOSYNE_DEFAULT_OWNER={alt[0]} "
-                            f"or check your profile/provider config."
-                        )
-            except Exception:
-                pass
-        return result
-    results = store.list(owner_id, category=category or None)
-    return {"mode": "list", "owner_id": owner_id, "category": category or None,
-            "results_count": len(results), "results": results, "store": "canonical"}
+    return handle_recall_canonical_request(store, owner_id, bank, arguments)
 
 
 def _handle_forget_canonical(arguments: Dict[str, Any]) -> Dict[str, Any]:
@@ -1215,8 +1176,54 @@ def _handle_forget_canonical(arguments: Dict[str, Any]) -> Dict[str, Any]:
 
     owner_id = _canonical_owner(arguments)
     retired = store.forget(owner_id, category, name)
-    return {"retired": retired, "owner_id": owner_id, "category": category,
+    return {"retired": retired, "owner_id": owner_id, "bank": bank, "category": category,
             "name": name, "store": "canonical"}
+
+
+def _handle_move_canonical(arguments: Dict[str, Any]) -> Dict[str, Any]:
+    """Handle mnemosyne_move_canonical tool call."""
+    from mnemosyne.core.canonical import CanonicalStore
+    from mnemosyne.host_canonical import CanonicalError, move_canonical
+
+    from_category = arguments.get("from_category")
+    from_name = arguments.get("from_name")
+    to_category = arguments.get("to_category")
+    to_name = arguments.get("to_name")
+    if not all(isinstance(v, str) and v.strip() for v in (from_category, from_name, to_category, to_name)):
+        return {"error": "from_category, from_name, to_category, and to_name are required"}
+
+    overwrite = bool(arguments.get("overwrite", False))
+    preserve_history = bool(arguments.get("preserve_history", True))
+
+    bank = _resolve_bank(arguments)
+    mem = _create_instance(bank=bank)
+    store = getattr(mem.beam, "canonical", None)
+    if store is None:
+        db_path = mem.beam.db_path if hasattr(mem.beam, "db_path") else mem.db_path
+        store = CanonicalStore(db_path=db_path, conn=mem.beam.conn)
+
+    owner_id = _canonical_owner(arguments)
+    try:
+        res = move_canonical(
+            store,
+            owner_id,
+            from_category,
+            from_name,
+            to_category,
+            to_name,
+            overwrite=overwrite,
+            preserve_history=preserve_history,
+        )
+    except CanonicalError as exc:
+        return {
+            "error": str(exc),
+            "error_code": exc.error_code,
+            "owner_id": owner_id,
+            "bank": bank,
+            "store": "canonical",
+        }
+    res["bank"] = bank
+    return res
 
 
 def _handle_scratchpad_write(arguments: Dict[str, Any]) -> Dict[str, Any]:
@@ -1354,6 +1361,20 @@ def _handle_diagnose(arguments: Dict[str, Any]) -> Dict[str, Any]:
     # Name the bank that was inspected so the report cannot be read as covering
     # a bank the caller did not ask about.
     result["bank"] = bank
+    try:
+        from mnemosyne.core.canonical import CanonicalStore
+        from mnemosyne.host_canonical import canonical_owner_info, canonical_scope_summary
+        mem = _create_instance(bank=bank or "default")
+        store = getattr(mem.beam, "canonical", None)
+        if store is None:
+            c_db_path = mem.beam.db_path if hasattr(mem.beam, "db_path") else mem.db_path
+            store = CanonicalStore(db_path=c_db_path, conn=mem.beam.conn)
+        owner_info = canonical_owner_info()
+        result["canonical"] = canonical_scope_summary(
+            store, owner_info["owner_id"], owner_source=owner_info["owner_source"]
+        )
+    except Exception:
+        pass
     return _serialize(result)
 
 
@@ -1545,6 +1566,7 @@ _TOOL_HANDLERS = {
     "mnemosyne_remember_canonical": _handle_remember_canonical,
     "mnemosyne_recall_canonical": _handle_recall_canonical,
     "mnemosyne_forget_canonical": _handle_forget_canonical,
+    "mnemosyne_move_canonical": _handle_move_canonical,
     "mnemosyne_scratchpad_write": _handle_scratchpad_write,
     "mnemosyne_scratchpad_read": _handle_scratchpad_read,
     "mnemosyne_scratchpad_clear": _handle_scratchpad_clear,
