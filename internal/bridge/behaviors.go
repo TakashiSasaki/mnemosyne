@@ -108,7 +108,8 @@ const (
 		"- Identifiers & metadata: Metadata is NOT indexed for search; always include searchable IDs, commit SHAs, hashes, and URLs inside 'content'.\n" +
 		"- Attribution: Include [written_by: <agent> @ YYYY-MM-DD] (or [updated_by: ...]) in content and metadata.written_by on writes.\n" +
 		"- Full recall: mnemosyne_recall_full returns untruncated content; if using mnemosyne_recall, follow up with mnemosyne_get when truncated=true.\n" +
-		"- Detailed guide: Read MCP resource mnemosyne://guide/usage (or call mnemosyne_shared_get(key=\"guide:mnemosyne:usage\") if your client does not support MCP Resources) for the full operational guide."
+		"- Detailed guide: Read MCP resource mnemosyne://guide/usage (or call mnemosyne_shared_get(key=\"guide:mnemosyne:usage\") if your client does not support MCP Resources) for the full operational guide.\n" +
+		"- Canonical registry: Call mnemosyne_shared_get(key=\"policy:canonical:registry\") for CanonicalStore category registry, naming rules, and domain schemas."
 )
 
 // adjustToolDefinition updates upstream tool descriptions and schemas to document
@@ -135,6 +136,8 @@ func adjustToolDefinition(tool *mcp.Tool, lim behaviorLimits) {
 				tool.Description += fmt.Sprintf(" A body of up to %d characters fits every supported kind.", n)
 			}
 		}
+		tool.Description = strings.TrimSpace(tool.Description) +
+			` For host memory conventions and key policies, read mnemosyne_shared_get(key="guide:mnemosyne:usage").`
 		adjustSharedRememberSchema(&tool.InputSchema)
 		relaxMetadataSchema(&tool.InputSchema)
 	case "mnemosyne_shared_recall":
@@ -183,6 +186,8 @@ func adjustToolDefinition(tool *mcp.Tool, lim behaviorLimits) {
 			tool.Description = strings.TrimSpace(tool.Description) +
 				" Note: content_preview in the response shows only the first 100 characters (input_length, stored_length, and truncated=false are also returned)."
 		}
+		tool.Description = strings.TrimSpace(tool.Description) +
+			` For host memory conventions and key policies, read mnemosyne_shared_get(key="guide:mnemosyne:usage").`
 		adjustRememberVeracitySchema(&tool.InputSchema)
 		relaxMetadataSchema(&tool.InputSchema)
 	case "mnemosyne_batch":
@@ -202,6 +207,8 @@ func adjustToolDefinition(tool *mcp.Tool, lim behaviorLimits) {
 			tool.Description = strings.TrimSpace(tool.Description) +
 				fmt.Sprintf(" Note: Canonical body is capped at <= %d characters.", lim.MaxWriteChars)
 		}
+		tool.Description = strings.TrimSpace(tool.Description) +
+			` Before writing structured/domain slots, read mnemosyne_shared_get(key="policy:canonical:registry") for category registry, naming rules, and body schemas.`
 	case "mnemosyne_recall_canonical", "mnemosyne_forget_canonical", "mnemosyne_move_canonical":
 		if lim.UnifySharedToDefault {
 			tool.Description = strings.ReplaceAll(tool.Description, "This operation is private to that owner.", "Operates in the active bank (shared 'default' bank by default).")
@@ -209,6 +216,10 @@ func adjustToolDefinition(tool *mcp.Tool, lim behaviorLimits) {
 				tool.Description = strings.TrimSpace(tool.Description) +
 					" Note: Operates in the active bank (shared 'default' bank by default)."
 			}
+		}
+		if tool.Name == "mnemosyne_recall_canonical" {
+			tool.Description = strings.TrimSpace(tool.Description) +
+				` For the category registry and domain schemas, read mnemosyne_shared_get(key="policy:canonical:registry").`
 		}
 	case "mnemosyne_stats":
 		tool.Description = strings.TrimSpace(tool.Description) +

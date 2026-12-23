@@ -763,8 +763,8 @@ func TestUnifySharedToDefaultBank(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer cs.Close()
-	if instr := cs.InitializeResult().Instructions; !strings.Contains(instr, "Single shared bank:") || !strings.Contains(instr, "Inflow routes & extraction guidance:") || !strings.Contains(instr, "Identifiers & metadata:") {
-		t.Fatalf("expected unifiedDefaultInstructions in initialize, got: %q", instr)
+	if instr := cs.InitializeResult().Instructions; !strings.Contains(instr, "Single shared bank:") || !strings.Contains(instr, "Inflow routes & extraction guidance:") || !strings.Contains(instr, "Identifiers & metadata:") || !strings.Contains(instr, "guide:mnemosyne:usage") || !strings.Contains(instr, "policy:canonical:registry") {
+		t.Fatalf("expected unifiedDefaultInstructions with entry-point pointers in initialize, got: %q", instr)
 	}
 	resList, err := cs.ListResources(context.Background(), nil)
 	if err != nil {
@@ -783,26 +783,45 @@ func TestUnifySharedToDefaultBank(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ReadResource failed: %v", err)
 	}
-	if len(guideRes.Contents) != 1 || !strings.Contains(guideRes.Contents[0].Text, "Single Shared Bank Policy") {
+	if len(guideRes.Contents) != 1 || !strings.Contains(guideRes.Contents[0].Text, "Single Shared Bank Policy") || !strings.Contains(guideRes.Contents[0].Text, "guide:mnemosyne:usage") || !strings.Contains(guideRes.Contents[0].Text, "policy:canonical:registry") {
 		t.Fatalf("unexpected ReadResource contents: %#v", guideRes.Contents)
 	}
 	_, listResp, _ := rpc(t, s.URL, "tools/list", map[string]any{})
+	seenPointers := map[string]bool{}
 	for _, raw := range rpcResult(t, listResp)["tools"].([]any) {
 		tm := raw.(map[string]any)
+		name, _ := tm["name"].(string)
 		desc, _ := tm["description"].(string)
-		switch tm["name"] {
+		switch name {
+		case "mnemosyne_remember":
+			if !strings.Contains(desc, `mnemosyne_shared_get(key="guide:mnemosyne:usage")`) {
+				t.Fatalf("expected guide:mnemosyne:usage pointer in mnemosyne_remember description: %q", desc)
+			}
+			seenPointers[name] = true
 		case "mnemosyne_shared_remember":
-			if strings.Contains(desc, "stay private") || !strings.Contains(desc, "unified 'default' bank") {
+			if strings.Contains(desc, "stay private") || !strings.Contains(desc, "unified 'default' bank") || !strings.Contains(desc, `mnemosyne_shared_get(key="guide:mnemosyne:usage")`) {
 				t.Fatalf("unexpected mnemosyne_shared_remember description: %q", desc)
 			}
+			seenPointers[name] = true
 		case "mnemosyne_shared_get":
-			if strings.Contains(desc, "shared surface DB") || !strings.Contains(desc, "unified 'default' bank") {
+			if strings.Contains(desc, "shared surface DB") || !strings.Contains(desc, "unified 'default' bank") || !strings.Contains(desc, "guide:mnemosyne:usage") || !strings.Contains(desc, "policy:canonical:registry") {
 				t.Fatalf("unexpected mnemosyne_shared_get description: %q", desc)
 			}
+			seenPointers[name] = true
+		case "mnemosyne_remember_canonical":
+			if !strings.Contains(desc, `mnemosyne_shared_get(key="policy:canonical:registry")`) {
+				t.Fatalf("expected policy:canonical:registry pointer in mnemosyne_remember_canonical description: %q", desc)
+			}
+			seenPointers[name] = true
 		case "mnemosyne_recall_full":
 			if strings.Contains(desc, "500-character") {
 				t.Fatalf("stale 500-character note in mnemosyne_recall_full: %q", desc)
 			}
+		}
+	}
+	for _, reqName := range []string{"mnemosyne_remember", "mnemosyne_shared_remember", "mnemosyne_shared_get", "mnemosyne_remember_canonical"} {
+		if !seenPointers[reqName] {
+			t.Fatalf("expected %s in tools/list", reqName)
 		}
 	}
 
@@ -907,11 +926,19 @@ func TestCanonicalOpsBridge(t *testing.T) {
 	}
 
 	lim := behaviorLimits{UnifySharedToDefault: true, MaxWriteChars: 65000}
+	remCanon := &mcp.Tool{Name: "mnemosyne_remember_canonical", Description: "Store canonical fact. Scoped privately to this profile."}
+	adjustToolDefinition(remCanon, lim)
+	if !strings.Contains(remCanon.Description, "default' bank") || !strings.Contains(remCanon.Description, `mnemosyne_shared_get(key="policy:canonical:registry")`) {
+		t.Fatalf("unexpected mnemosyne_remember_canonical description: %q", remCanon.Description)
+	}
 	for _, name := range []string{"mnemosyne_recall_canonical", "mnemosyne_forget_canonical", "mnemosyne_move_canonical"} {
 		tool := &mcp.Tool{Name: name, Description: "This operation is private to that owner."}
 		adjustToolDefinition(tool, lim)
 		if !strings.Contains(tool.Description, "default' bank") {
 			t.Fatalf("expected unified default bank description for %s, got %q", name, tool.Description)
+		}
+		if name == "mnemosyne_recall_canonical" && !strings.Contains(tool.Description, `mnemosyne_shared_get(key="policy:canonical:registry")`) {
+			t.Fatalf("expected policy:canonical:registry pointer for %s, got %q", name, tool.Description)
 		}
 	}
 

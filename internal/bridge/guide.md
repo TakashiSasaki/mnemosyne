@@ -29,6 +29,7 @@ This Mnemosyne MCP server serves persistent cross-session and cross-agent memory
 - **Structured lookups**: Use `mnemosyne_shared_get(key=...)` for keyed revisions, `mnemosyne_recall_canonical` for canonical slots (separate from `mnemosyne_recall`; supports `list_categories=true`, `query` + `category`, `offset`/`has_more` paging, and `include_history=true`), `mnemosyne_move_canonical` for atomic category/name renames, `mnemosyne_diagnose` to check resolved `canonical.owner_id` and slot counts, and `mnemosyne_triple_query` / `mnemosyne_graph_query` for knowledge graph queries.
 - **Query phrasing**: In hybrid recall, prefer space-separated technical keywords, identifiers, service names, or hostnames rather than particle-heavy full sentences.
 - **Identifiers & `metadata`**: `metadata` is payload-only (NOT embedded or FTS-indexed). Always include searchable identifiers—commit SHAs, SHA-256 hashes, UUIDs, URLs, ticket IDs—directly inside `content` (and optionally in `canonical` / `triples` when querying a single current value).
+- **Host conventions & CanonicalStore registry**: Call `mnemosyne_shared_get(key="guide:mnemosyne:usage")` for the latest host memory conventions (especially for clients without MCP Resource support), and `mnemosyne_shared_get(key="policy:canonical:registry")` for the `CanonicalStore` category registry, naming rules, and domain schemas.
 
 ## 4. Attribution & Non-Destructive Updates
 

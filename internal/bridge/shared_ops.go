@@ -67,6 +67,7 @@ func buildSharedGetTool(lim behaviorLimits) *mcp.Tool {
 		desc = "Retrieve a single memory in one call by its logical 'key' (from mnemosyne_shared_remember) or by its memory_id from the unified 'default' bank. Pure read with no side effects."
 		title = "Get Memory by Key or ID"
 	}
+	desc += ` Entry-point keys: "guide:mnemosyne:usage" (host memory guide) and "policy:canonical:registry" (CanonicalStore category registry and schemas).`
 	schema := json.RawMessage(fmt.Sprintf(`{
   "type": "object",
   "properties": {
