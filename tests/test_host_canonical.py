@@ -71,6 +71,83 @@ class TestCanonicalSearchAndEscaping(_TempCanonicalTest):
         pref_hits = self.store.search("default", "日本語", category="preference")
         self.assertEqual([r["category"] for r in pref_hits], ["preference"])
 
+    def test_search_page_multi_term_and_matching(self):
+        self.store.remember("default", "infra", "dns_zone", "moukaeritai.work DNS records on Cloudflare")
+        self.store.remember("default", "infra", "web_host", "moukaeritai.work Caddy reverse proxy")
+        self.store.remember("default", "ops", "dns_check", "local DNS resolver healthcheck")
+
+        # Forward and reverse order with ASCII space
+        fwd = search_canonical_page(self.store, "default", "moukaeritai.work DNS")
+        self.assertEqual([r["name"] for r in fwd["results"]], ["dns_zone"])
+        self.assertEqual(fwd["total_count"], 1)
+
+        rev = search_canonical_page(self.store, "default", "DNS moukaeritai.work")
+        self.assertEqual([r["name"] for r in rev["results"]], ["dns_zone"])
+
+        # Full-width space separator (\u3000)
+        fw = search_canonical_page(self.store, "default", "moukaeritai.work\u3000DNS")
+        self.assertEqual([r["name"] for r in fw["results"]], ["dns_zone"])
+
+        # Cross-column matching: category + body, name + body
+        cat_body = search_canonical_page(self.store, "default", "infra Caddy")
+        self.assertEqual([r["name"] for r in cat_body["results"]], ["web_host"])
+
+        name_body = search_canonical_page(self.store, "default", "dns_check healthcheck")
+        self.assertEqual([r["name"] for r in name_body["results"]], ["dns_check"])
+
+        # ASCII case-insensitivity (COLLATE NOCASE)
+        nocase = search_canonical_page(self.store, "default", "MOUKAERITAI.WORK dns")
+        self.assertEqual([r["name"] for r in nocase["results"]], ["dns_zone"])
+
+        # Negative case: only one term present -> excluded
+        neg = search_canonical_page(self.store, "default", "moukaeritai.work healthcheck")
+        self.assertEqual(neg["results"], [])
+        self.assertEqual(neg["total_count"], 0)
+
+    def test_search_page_multi_term_wildcards_and_blank(self):
+        self.store.remember("default", "ops", "pct_a_b", r"100% ready at C:\data\run")
+        self.store.remember("default", "ops", "pct_axb", r"1000 ready at C:/data/run")
+
+        hits = search_canonical_page(self.store, "default", r"100% a_b C:\data")
+        self.assertEqual([r["name"] for r in hits["results"]], ["pct_a_b"])
+
+        # Blank queries (ASCII space, full-width space, tabs/newlines) return empty
+        for blank in ("", "   ", "\u3000", " \u3000\t\n "):
+            res = search_canonical_page(self.store, "default", blank)
+            self.assertEqual(res["results"], [])
+            self.assertEqual(res["total_count"], 0)
+
+    def test_search_page_max_tokens_fallback(self):
+        many = " ".join(f"tok{i}" for i in range(65))
+        self.store.remember("default", "ops", "many_exact", f"prefix {many} suffix")
+        self.store.remember("default", "ops", "many_split", " ".join(f"tok{i}" for i in reversed(range(65))))
+
+        res = search_canonical_page(self.store, "default", many)
+        self.assertEqual([r["name"] for r in res["results"]], ["many_exact"])
+
+    def test_search_page_multi_term_pagination(self):
+        for i in range(5):
+            self.store.remember("default", "infra", f"node_{i:02d}", f"moukaeritai.work DNS node {i}")
+        self.store.remember("default", "infra", "other_node", "moukaeritai.work only")
+
+        p1 = search_canonical_page(self.store, "default", "DNS moukaeritai.work", limit=2, offset=0)
+        self.assertEqual([r["name"] for r in p1["results"]], ["node_00", "node_01"])
+        self.assertEqual(p1["total_count"], 5)
+        self.assertTrue(p1["has_more"])
+        self.assertEqual(p1["next_offset"], 2)
+
+        p2 = search_canonical_page(self.store, "default", "DNS moukaeritai.work", limit=2, offset=p1["next_offset"])
+        self.assertEqual([r["name"] for r in p2["results"]], ["node_02", "node_03"])
+        self.assertEqual(p2["total_count"], 5)
+        self.assertTrue(p2["has_more"])
+        self.assertEqual(p2["next_offset"], 4)
+
+        p3 = search_canonical_page(self.store, "default", "DNS moukaeritai.work", limit=2, offset=p2["next_offset"])
+        self.assertEqual([r["name"] for r in p3["results"]], ["node_04"])
+        self.assertEqual(p3["total_count"], 5)
+        self.assertFalse(p3["has_more"])
+        self.assertIsNone(p3["next_offset"])
+
 
 class TestCanonicalPagination(_TempCanonicalTest):
     def test_list_page_boundaries(self):

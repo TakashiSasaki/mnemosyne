@@ -40,6 +40,9 @@ class SlotConflictError(CanonicalError):
     error_code = "SLOT_CONFLICT"
 
 
+MAX_CANONICAL_QUERY_TOKENS = 64
+
+
 def escape_like(text: str) -> str:
     """Escape SQLite LIKE metacharacters using backslash as the escape char."""
     return (
@@ -151,20 +154,26 @@ def search_canonical_page(
     limit: Optional[int] = 10,
     offset: int = 0,
 ) -> Dict[str, Any]:
-    """Substring-search current canonical rows with LIKE escaping and paging."""
+    """Whitespace-separated multi-term AND substring search with LIKE escaping and paging."""
     norm_limit, norm_offset = _validate_paging(limit, offset, default_limit=10)
     stripped = (query or "").strip()
     if not stripped:
         return _page_envelope([], 0, norm_limit, norm_offset)
 
-    like = f"%{escape_like(stripped)}%"
-    where = (
-        "owner_id = ? AND valid_until IS NULL "
-        "AND (body LIKE ? ESCAPE '\\' COLLATE NOCASE "
-        "     OR name LIKE ? ESCAPE '\\' COLLATE NOCASE "
-        "     OR category LIKE ? ESCAPE '\\' COLLATE NOCASE)"
-    )
-    params: List[Any] = [owner_id, like, like, like]
+    tokens = list(dict.fromkeys(stripped.split()))
+    if len(tokens) > MAX_CANONICAL_QUERY_TOKENS:
+        tokens = [stripped]
+
+    where = "owner_id = ? AND valid_until IS NULL"
+    params: List[Any] = [owner_id]
+    for token in tokens:
+        like = f"%{escape_like(token)}%"
+        where += (
+            " AND (body LIKE ? ESCAPE '\\' COLLATE NOCASE "
+            "      OR name LIKE ? ESCAPE '\\' COLLATE NOCASE "
+            "      OR category LIKE ? ESCAPE '\\' COLLATE NOCASE)"
+        )
+        params.extend([like, like, like])
     if category:
         where += " AND category = ?"
         params.append(category)

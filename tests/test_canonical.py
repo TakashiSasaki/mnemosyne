@@ -186,6 +186,50 @@ class TestListAndSearch(_TempDBTest):
     def test_search_blank_query_returns_empty(self):
         self.store.remember("jessi", "voice", "register", "warm")
         self.assertEqual(self.store.search("jessi", "   "), [])
+        self.assertEqual(self.store.search("jessi", "\u3000\t\n"), [])
+
+    def test_search_multi_term_and_matching(self):
+        self.store.remember("jessi", "infra", "dns_zone", "moukaeritai.work DNS records")
+        self.store.remember("jessi", "infra", "web_host", "moukaeritai.work Caddy proxy")
+        self.store.remember("jessi", "ops", "dns_check", "local DNS check")
+
+        # Forward and reverse order
+        self.assertEqual(
+            [r["name"] for r in self.store.search("jessi", "moukaeritai.work DNS")],
+            ["dns_zone"],
+        )
+        self.assertEqual(
+            [r["name"] for r in self.store.search("jessi", "DNS moukaeritai.work")],
+            ["dns_zone"],
+        )
+        # Full-width space separator
+        self.assertEqual(
+            [r["name"] for r in self.store.search("jessi", "moukaeritai.work\u3000DNS")],
+            ["dns_zone"],
+        )
+        # Cross-column matching (category+body, name+body)
+        self.assertEqual(
+            [r["name"] for r in self.store.search("jessi", "infra Caddy")],
+            ["web_host"],
+        )
+        self.assertEqual(
+            [r["name"] for r in self.store.search("jessi", "dns_check local")],
+            ["dns_check"],
+        )
+        # ASCII case-insensitivity
+        self.assertEqual(
+            [r["name"] for r in self.store.search("jessi", "MOUKAERITAI.WORK dns")],
+            ["dns_zone"],
+        )
+        # Negative case
+        self.assertEqual(self.store.search("jessi", "moukaeritai.work local"), [])
+
+    def test_search_multi_term_wildcards_escaped(self):
+        self.store.remember("jessi", "ops", "pct_a_b", r"100% ready at C:\data\run")
+        self.store.remember("jessi", "ops", "pct_axb", r"1000 ready at C:/data/run")
+
+        hits = self.store.search("jessi", r"100% a_b C:\data")
+        self.assertEqual([r["name"] for r in hits], ["pct_a_b"])
 
 
 class TestExportImport(_TempDBTest):

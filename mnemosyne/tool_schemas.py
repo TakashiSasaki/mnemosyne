@@ -432,10 +432,11 @@ RECALL_CANONICAL_SCHEMA = {
         "(separate from working/episodic recall in mnemosyne_recall). Mode "
         "precedence: (1) list_categories=true enumerates distinct categories "
         "with {category, current_count, retired_count, total_count} (ignores "
-        "query/category/name/limit/offset); (2) non-empty query runs literal "
-        "substring search across body, name, and category (LIKE wildcards "
-        "escaped; ASCII case-insensitive; Japanese substrings supported; "
-        "optional category filter; ignores name and include_history); "
+        "query/category/name/limit/offset); (2) non-empty query runs "
+        "whitespace-separated (including full-width space) multi-term AND "
+        "substring search where each token matches body, name, or category "
+        "(LIKE wildcards escaped; ASCII case-insensitive; Japanese substrings "
+        "supported; optional category filter; ignores name and include_history); "
         "(3) category+name returns the single current slot (or version history "
         "when include_history=true); (4) otherwise lists current slots "
         "(optionally filtered by category; passing name alone without category "
@@ -448,7 +449,7 @@ RECALL_CANONICAL_SCHEMA = {
         "properties": {
             "category": {"type": "string", "description": "Exact category filter (list/search/recall/history modes)", "default": ""},
             "name": {"type": "string", "description": "Exact slot name (requires category; ignored if category is empty)", "default": ""},
-            "query": {"type": "string", "description": "Literal substring search across body, name, and category (wildcards escaped; optional category filter; current rows only)", "default": ""},
+            "query": {"type": "string", "description": "Whitespace-separated (ASCII/full-width) multi-term AND substring search; each token matches body, name, or category (LIKE wildcards escaped; ASCII case-insensitive; Japanese substrings supported; optional category filter; current rows only)", "default": ""},
             "include_history": {"type": "boolean", "description": "Include superseded/retired versions (requires category+name)", "default": False},
             "list_categories": {"type": "boolean", "description": "Enumerate distinct categories with slot counts", "default": False},
             "include_retired": {"type": "boolean", "description": "With list_categories=true, also include categories that only have retired rows", "default": False},

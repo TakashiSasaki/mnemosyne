@@ -422,28 +422,40 @@ class CanonicalStore:
         known-key reads use ``recall`` instead; this is the fuzzy fallback that
         lets full-text lookups span canonical entries.
         """
-        if not query or not query.strip():
+        stripped = (query or "").strip()
+        if not stripped:
             return []
-        escaped = (
-            query.strip()
-            .replace("\\", "\\\\")
-            .replace("%", "\\%")
-            .replace("_", "\\_")
-        )
-        like = f"%{escaped}%"
+        max_tokens = 64
+        tokens = list(dict.fromkeys(stripped.split()))
+        if len(tokens) > max_tokens:
+            tokens = [stripped]
+
         params: List[object] = [owner_id]
         category_clause = ""
         if category:
             category_clause = "AND category = ? "
             params.append(category)
-        params.extend([like, like, like, int(limit)])
+        token_clauses: List[str] = []
+        for token in tokens:
+            escaped = (
+                token
+                .replace("\\", "\\\\")
+                .replace("%", "\\%")
+                .replace("_", "\\_")
+            )
+            like = f"%{escaped}%"
+            token_clauses.append(
+                "AND (body LIKE ? ESCAPE '\\' COLLATE NOCASE "
+                "     OR name LIKE ? ESCAPE '\\' COLLATE NOCASE "
+                "     OR category LIKE ? ESCAPE '\\' COLLATE NOCASE) "
+            )
+            params.extend([like, like, like])
+        params.append(int(limit))
         rows = self.conn.execute(
             "SELECT * FROM canonical_facts "
             "WHERE owner_id = ? AND valid_until IS NULL "
             f"{category_clause}"
-            "AND (body LIKE ? ESCAPE '\\' COLLATE NOCASE "
-            "     OR name LIKE ? ESCAPE '\\' COLLATE NOCASE "
-            "     OR category LIKE ? ESCAPE '\\' COLLATE NOCASE) "
+            f"{''.join(token_clauses)}"
             "ORDER BY category, name LIMIT ?",
             tuple(params),
         ).fetchall()
