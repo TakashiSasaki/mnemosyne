@@ -405,7 +405,14 @@ class CanonicalStore:
         ).fetchall()
         return [dict(r) for r in rows]
 
-    def search(self, owner_id: str, query: str, limit: int = 10) -> List[Dict]:
+    def search(
+        self,
+        owner_id: str,
+        query: str,
+        limit: int = 10,
+        *,
+        category: Optional[str] = None,
+    ) -> List[Dict]:
         """Owner-scoped substring search over current canonical values.
 
         Matches ``query`` (case-insensitive) against body, name, and category
@@ -417,15 +424,28 @@ class CanonicalStore:
         """
         if not query or not query.strip():
             return []
-        like = f"%{query.strip()}%"
+        escaped = (
+            query.strip()
+            .replace("\\", "\\\\")
+            .replace("%", "\\%")
+            .replace("_", "\\_")
+        )
+        like = f"%{escaped}%"
+        params: List[object] = [owner_id]
+        category_clause = ""
+        if category:
+            category_clause = "AND category = ? "
+            params.append(category)
+        params.extend([like, like, like, int(limit)])
         rows = self.conn.execute(
             "SELECT * FROM canonical_facts "
             "WHERE owner_id = ? AND valid_until IS NULL "
-            "AND (body LIKE ? COLLATE NOCASE "
-            "     OR name LIKE ? COLLATE NOCASE "
-            "     OR category LIKE ? COLLATE NOCASE) "
+            f"{category_clause}"
+            "AND (body LIKE ? ESCAPE '\\' COLLATE NOCASE "
+            "     OR name LIKE ? ESCAPE '\\' COLLATE NOCASE "
+            "     OR category LIKE ? ESCAPE '\\' COLLATE NOCASE) "
             "ORDER BY category, name LIMIT ?",
-            (owner_id, like, like, like, int(limit)),
+            tuple(params),
         ).fetchall()
         return [dict(r) for r in rows]
 

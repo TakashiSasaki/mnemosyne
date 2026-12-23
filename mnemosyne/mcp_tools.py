@@ -1154,8 +1154,9 @@ def _handle_recall_canonical(arguments: Dict[str, Any]) -> Dict[str, Any]:
     owner_id = _canonical_owner(arguments)
 
     if query:
-        results = store.search(owner_id, query, limit=limit)
+        results = store.search(owner_id, query, limit=limit, category=category or None)
         return {"mode": "search", "owner_id": owner_id, "query": query,
+                "category": category or None,
                 "results_count": len(results), "results": results, "store": "canonical"}
     if category and name:
         if include_history:
