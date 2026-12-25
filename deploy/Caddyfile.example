@@ -7,7 +7,6 @@ mnemosyne.example.com {
 	}
 	handle @trusted_mcp {
 		reverse_proxy 127.0.0.1:8787 {
-			flush_interval -1
 			header_up Host {upstream_hostport}
 		}
 	}

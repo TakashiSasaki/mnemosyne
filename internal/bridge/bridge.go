@@ -4,6 +4,7 @@
 package bridge
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"encoding/hex"
@@ -13,6 +14,7 @@ import (
 	"log/slog"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
 	"time"
 
@@ -640,6 +642,81 @@ func (b *Bridge) getPrompt(ctx context.Context, req *mcp.GetPromptRequest) (*mcp
 	return result, nil
 }
 
+const maxBufferedJSONResponseBytes = 16 << 20
+
+// bufferedJSONResponseWriter buffers finite application/json POST /mcp responses
+// so Go's net/http emits an explicit Content-Length header instead of
+// Transfer-Encoding: chunked (which can trigger IncompleteRead on some clients
+// and egress proxies). Non-JSON responses (such as legacy SSE streams) and
+// responses exceeding maxBufferedJSONResponseBytes pass through unbuffered.
+type bufferedJSONResponseWriter struct {
+	http.ResponseWriter
+	buf         bytes.Buffer
+	maxBytes    int
+	wroteHeader bool
+	passthrough bool
+	statusCode  int
+}
+
+func (w *bufferedJSONResponseWriter) WriteHeader(code int) {
+	if w.wroteHeader {
+		return
+	}
+	w.wroteHeader = true
+	w.statusCode = code
+	ct := strings.ToLower(strings.TrimSpace(w.Header().Get("Content-Type")))
+	mediaType := ct
+	if idx := strings.IndexByte(ct, ';'); idx >= 0 {
+		mediaType = strings.TrimSpace(ct[:idx])
+	}
+	if code == http.StatusNoContent || code == http.StatusNotModified || code == http.StatusAccepted || (code >= 100 && code < 200) || mediaType != "application/json" {
+		w.passthrough = true
+		w.ResponseWriter.WriteHeader(code)
+	}
+}
+
+func (w *bufferedJSONResponseWriter) Write(p []byte) (int, error) {
+	if !w.wroteHeader {
+		w.WriteHeader(http.StatusOK)
+	}
+	if w.passthrough {
+		return w.ResponseWriter.Write(p)
+	}
+	if w.buf.Len()+len(p) > w.maxBytes {
+		w.passthrough = true
+		w.ResponseWriter.WriteHeader(w.statusCode)
+		if w.buf.Len() > 0 {
+			if _, err := w.ResponseWriter.Write(w.buf.Bytes()); err != nil {
+				w.buf.Reset()
+				return 0, err
+			}
+			w.buf.Reset()
+		}
+		return w.ResponseWriter.Write(p)
+	}
+	return w.buf.Write(p)
+}
+
+func (w *bufferedJSONResponseWriter) Flush() {
+	if w.passthrough {
+		if flusher, ok := w.ResponseWriter.(http.Flusher); ok {
+			flusher.Flush()
+		}
+	}
+}
+
+func (w *bufferedJSONResponseWriter) finish() {
+	if !w.wroteHeader || w.passthrough {
+		return
+	}
+	w.Header().Del("Transfer-Encoding")
+	w.Header().Set("Content-Length", strconv.Itoa(w.buf.Len()))
+	w.ResponseWriter.WriteHeader(w.statusCode)
+	if w.buf.Len() > 0 {
+		_, _ = w.ResponseWriter.Write(w.buf.Bytes())
+	}
+}
+
 // Handler serves stateless modern MCP, plus the SDK's legacy compatibility path.
 func (b *Bridge) Handler() http.Handler {
 	mux := http.NewServeMux()
@@ -659,6 +736,14 @@ func (b *Bridge) Handler() http.Handler {
 				return
 			}
 			w.WriteHeader(http.StatusNoContent)
+			return
+		case http.MethodPost:
+			bw := &bufferedJSONResponseWriter{
+				ResponseWriter: w,
+				maxBytes:       maxBufferedJSONResponseBytes,
+			}
+			defer bw.finish()
+			streamable.ServeHTTP(bw, r)
 			return
 		}
 		streamable.ServeHTTP(w, r)
