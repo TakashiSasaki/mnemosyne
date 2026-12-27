@@ -34,5 +34,6 @@ handle @mnemosyne_landing {
         Cross-Origin-Resource-Policy same-origin
         Permissions-Policy "camera=(), microphone=(), geolocation=()"
     }
+    header /manifest.webmanifest >Content-Type "application/manifest+json; charset=utf-8"
     file_server
 }

@@ -22,6 +22,8 @@ with tempfile.TemporaryDirectory() as temp, sync_playwright() as pw:
         page.wait_for_function("navigator.serviceWorker.controller !== null")
         page.wait_for_selector("#chart button")
         cdp = context.new_cdp_session(page)
+        manifest = context.request.get(origin + "/manifest.webmanifest")
+        assert manifest.headers.get("content-type", "").split(";")[0] == "application/manifest+json"
         assert not cdp.send("Page.getAppManifest")["errors"]
         assert not cdp.send("Page.getInstallabilityErrors")["installabilityErrors"]
         page.wait_for_function("typeof promptEvent === 'object'", timeout=15000)
