@@ -105,6 +105,16 @@ class Summary(unittest.TestCase):
 
 
 class App(unittest.TestCase):
+    def test_unique_dom_ids(self):
+        from html.parser import HTMLParser
+        ids = []
+        class Ids(HTMLParser):
+            def handle_starttag(self, tag, attrs):
+                ids.extend(value for name, value in attrs if name == "id")
+        Ids().feed((ROOT / "public/index.html").read_text())
+        self.assertIn("refresh", ids)
+        self.assertEqual(len(ids), len(set(ids)))
+
     def test_manifest_and_icons(self):
         public = ROOT / 'public'
         manifest = json.loads((public / 'manifest.webmanifest').read_text())

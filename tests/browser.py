@@ -14,6 +14,7 @@ with tempfile.TemporaryDirectory() as temp, sync_playwright() as pw:
         user_data_dir=temp, executable_path=args.chromium, locale="ja-JP")
     try:
         page = context.new_page()
+        page.set_default_timeout(8000)
         errors = []
         page.on("pageerror", lambda err: errors.append(str(err)))
         page.on("console", lambda msg: errors.append(msg.text) if msg.type == "error" else None)

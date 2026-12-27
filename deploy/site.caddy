@@ -7,7 +7,7 @@ handle @mnemosyne_summary {
     header {
         X-Content-Type-Options nosniff
         Cross-Origin-Resource-Policy same-origin
-        Cache-Control no-store
+        >Cache-Control no-store
     }
     reverse_proxy unix/{$XDG_RUNTIME_DIR}/mnemosyne-site.sock {
         import access_notice_upstream
