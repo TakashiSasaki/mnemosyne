@@ -3,29 +3,81 @@ const el = id => document.getElementById(id);
 const all = selector => document.querySelectorAll(selector);
 const install = el('install');
 const guide = el('guide');
-const standalone = matchMedia('(display-mode: standalone)');
+const installedBadge = el('installed');
+const appMode = matchMedia('(display-mode: standalone), (display-mode: minimal-ui), (display-mode: window-controls-overlay)');
+const inApp = () => appMode.matches || navigator.standalone === true;
+const manifestUrl = document.querySelector('link[rel="manifest"]').href;
+const appId = new URL('/', location.href).href;
 let promptEvent;
-let installed = standalone.matches || !!navigator.standalone;
+let confirmation = null;
+let prompting = false;
+let waiting;
+let query = 0;
+// Keep the manual guide available even if the browser never answers.
+const initialFallback = setTimeout(displayInstall, 1500);
 
 function displayInstall() {
-  install.hidden = false;
-  install.disabled = installed;
-  install.querySelector('span').textContent = installed ? 'インストール済み' : 'インストール';
-  install.querySelector('use').setAttribute('href', installed ? '#tick' : '#download');
+  clearTimeout(initialFallback);
+  const installed = inApp() || confirmation !== null;
+  installedBadge.hidden = !installed;
+  install.hidden = installed;
+  install.disabled = prompting || Boolean(waiting);
+  install.querySelector('span').textContent = waiting ? '確認中…' : 'インストール';
+  if (installed && guide.open) guide.close();
+}
+
+function matchesThisApp(app) {
+  if (app?.platform !== 'webapp' || !(app.id || app.url)) return false;
+  try {
+    return (!app.id || new URL(app.id, location.href).href === appId) &&
+      (!app.url || new URL(app.url, location.href).href === manifestUrl);
+  } catch {
+    return false;
+  }
+}
+
+function confirmedInstall(source) {
+  // A prompt or focus query may still be pending when the browser confirms.
+  ++query;
+  confirmation = source;
+  clearTimeout(waiting);
+  waiting = undefined;
+  promptEvent = undefined;
+  displayInstall();
+}
+
+async function checkInstall() {
+  const request = ++query;
+  if (inApp() || typeof navigator.getInstalledRelatedApps !== 'function') {
+    displayInstall();
+    return;
+  }
+  try {
+    const apps = await navigator.getInstalledRelatedApps();
+    if (request !== query) return;
+    if (apps.some(matchesThisApp)) return confirmedInstall('lookup');
+    // An empty result can also mean this browser does not yet support PWA
+    // lookups. Only revoke an earlier positive lookup, not appinstalled.
+    if (confirmation === 'lookup') confirmation = null;
+  } catch {
+    // A blocked or unsupported lookup is inconclusive. Never infer from storage.
+  }
+  if (request === query) displayInstall();
 }
 
 window.addEventListener('beforeinstallprompt', event => {
   event.preventDefault();
   promptEvent = event;
-  installed = false;
-  displayInstall();
+  if (confirmation === 'event') confirmation = null;
+  checkInstall();
 });
 window.addEventListener('appinstalled', () => {
-  installed = true;
-  promptEvent = undefined;
-  guide.close();
-  displayInstall();
+  confirmedInstall('event');
+  checkInstall();
 });
+window.addEventListener('focus', checkInstall);
+if (appMode.addEventListener) appMode.addEventListener('change', checkInstall);
+else appMode.addListener(checkInstall);
 
 function showGuide() {
   const apple = /iPhone|iPad|iPod/.test(navigator.userAgent) ||
@@ -47,19 +99,27 @@ install.addEventListener('click', async () => {
   if (!promptEvent) return showGuide();
   const pending = promptEvent;
   promptEvent = undefined;
-  install.disabled = true;
+  prompting = true;
+  displayInstall();
   try {
     await pending.prompt();
     const choice = await pending.userChoice;
-    if (choice.outcome === 'accepted') installed = true;
+    if (choice.outcome === 'accepted' && !confirmation && !inApp()) {
+      // Acceptance alone is not confirmation. Allow time for appinstalled.
+      waiting = setTimeout(() => {
+        waiting = undefined;
+        displayInstall();
+        checkInstall();
+      }, 10000);
+      checkInstall();
+    }
   } catch {
-    if (!installed) showGuide();
+    if (!inApp() && !confirmation) showGuide();
   } finally {
+    prompting = false;
     displayInstall();
   }
 });
-displayInstall();
-
 if ('serviceWorker' in navigator) {
   navigator.serviceWorker.register('/sw.js', {updateViaCache:'none'}).catch(() => {
     // Keep status and manual installation help available without a worker.
@@ -201,6 +261,7 @@ function draw(value, problem = '') {
 
 const offline = 'オフラインです。再接続すると最新の状態を取得します。';
 async function refresh() {
+  checkInstall();
   if (!navigator.onLine) return draw(null, offline);
   if (busy) return;
   busy = true;

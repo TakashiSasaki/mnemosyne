@@ -120,6 +120,11 @@ class App(unittest.TestCase):
         manifest = json.loads((public / 'manifest.webmanifest').read_text())
         self.assertEqual(manifest["display"],"standalone")
         self.assertEqual(manifest["start_url"],"/")
+        self.assertEqual(manifest["id"], "/")
+        self.assertEqual(manifest["related_applications"], [{
+            "platform":"webapp", "url":"/manifest.webmanifest",
+            "id":"https://mnemosyne.moukaeritai.work/"
+        }])
         self.assertEqual({(i['purpose'],i['sizes']) for i in manifest['icons']},
                          {(p,s) for p in ("any","maskable") for s in ("192x192","512x512")})
         for item in manifest["icons"] + [{"src":"/apple-touch-icon.png", "sizes":"180x180"}]:

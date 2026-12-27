@@ -61,7 +61,53 @@ with tempfile.TemporaryDirectory() as temp, sync_playwright() as pw:
             page.click("#install")
             assert page.evaluate("window.didPrompt")
             assert page.locator("#install").is_disabled() == (outcome == "accepted")
+        # Accepting a prompt starts the operation. The browser confirms it separately.
+        assert page.locator("#installed").is_hidden()
+        assert page.locator("#install").inner_text() == "確認中…"
+        page.evaluate("window.dispatchEvent(new Event('appinstalled'))")
+        page.locator("#installed").wait_for()
+        assert page.locator("#install").is_hidden()
+        assert page.locator("#installed").inner_text() == "インストール済み"
+
+        # A normal browser tab should track its own PWA across install and removal.
+        page.evaluate("""() => {
+            window.related = [{platform:'webapp', id:location.origin+'/', url:location.origin+'/manifest.webmanifest'}];
+            Object.defineProperty(navigator, 'getInstalledRelatedApps', {
+                configurable:true, value:async () => window.related
+            });
+            return checkInstall();
+        }""")
+        for width in (1440, 375, 320):
+            page.set_viewport_size({"width":width, "height":800})
+            assert page.locator("#installed").is_visible()
+            assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
+        page.evaluate("""() => {
+            window.related = [{platform:'webapp',id:'/another-app'},
+                              {platform:'play',url:'/manifest.webmanifest'}];
+            window.dispatchEvent(new Event('focus'));
+        }""")
+        page.locator("#install").wait_for()
+        assert page.locator("#installed").is_hidden()
+        page.evaluate("""() => {
+            window.related = [{platform:'webapp',url:'/manifest.webmanifest'}];
+            window.dispatchEvent(new Event('focus'));
+        }""")
+        page.locator("#installed").wait_for()
+        page.evaluate("""() => {
+            window.related = [];
+            window.dispatchEvent(new Event('focus'));
+        }""")
+        page.locator("#install").wait_for()
+        assert page.locator("#installed").is_hidden()
+        page.evaluate("""() => {
+            Object.defineProperty(navigator, 'getInstalledRelatedApps', {value:undefined});
+            Object.defineProperty(navigator, 'standalone', {value:true});
+            return checkInstall();
+        }""")
+        assert page.locator("#installed").is_visible()
+        assert page.locator("#install").is_hidden()
         assert not errors, errors
+        print("Verified install confirmation, matching app, removal and standalone display")
         paths = page.evaluate("""async () => (await (await caches.open((await caches.keys())
               .find(key=>key.startsWith('mnemosyne-public-shell-')))).keys())
               .map(item=>new URL(item.url).pathname)""")
