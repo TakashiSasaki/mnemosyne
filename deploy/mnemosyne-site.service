@@ -1,0 +1,16 @@
+[Unit]
+Description=Public Mnemosyne status summary
+Requires=mnemosyne-site.socket
+After=mnemosyne-site.socket
+
+[Service]
+ExecStart=/usr/bin/python3 -ISB %h/.local/share/mnemosyne-site/status.py
+Environment=LC_ALL=C TZ=UTC
+UnsetEnvironment=PYTHONPATH PYTHONHOME
+UMask=0077
+LimitCORE=0
+NoNewPrivileges=yes
+PrivateTmp=yes
+RestrictAddressFamilies=AF_UNIX AF_INET
+MemoryMax=96M
+TasksMax=12

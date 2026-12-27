@@ -1,0 +1,10 @@
+[Unit]
+Description=Local socket for the public Mnemosyne status summary
+
+[Socket]
+ListenStream=%t/mnemosyne-site.sock
+SocketMode=0600
+RemoveOnStop=yes
+
+[Install]
+WantedBy=sockets.target

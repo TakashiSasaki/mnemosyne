@@ -1,0 +1,18 @@
+{
+  "id": "/",
+  "name": "Mnemosyne | 稼働とバックアップ",
+  "short_name": "Mnemosyne",
+  "lang": "ja",
+  "description": "Mnemosyne MCP の稼働状況とバックアップの復元検証結果を確認できます。",
+  "start_url": "/",
+  "scope": "/",
+  "display": "standalone",
+  "theme_color": "#0b3234",
+  "background_color": "#f5f6f3",
+  "icons": [
+    {"src": "/icons/any-192.png", "sizes": "192x192", "type": "image/png", "purpose": "any"},
+    {"src": "/icons/any-512.png", "sizes": "512x512", "type": "image/png", "purpose": "any"},
+    {"src": "/icons/maskable-192.png", "sizes": "192x192", "type": "image/png", "purpose": "maskable"},
+    {"src": "/icons/maskable-512.png", "sizes": "512x512", "type": "image/png", "purpose": "maskable"}
+  ]
+}

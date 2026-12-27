@@ -1,0 +1,108 @@
+<!doctype html>
+<html lang="ja">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="theme-color" content="#0b3234">
+  <meta name="description" content="Mnemosyne MCP サーバーの稼働状況、毎日のバックアップの保存量と復元検証の結果、GitHub のソースコードを確認できます。">
+  <title>Mnemosyne | 稼働とバックアップ</title>
+  <link rel="icon" href="/favicon.ico" sizes="16x16 32x32 48x48">
+  <link rel="icon" href="/favicon.svg" type="image/svg+xml" sizes="any">
+  <link rel="apple-touch-icon" href="/apple-touch-icon.png" sizes="180x180">
+  <link rel="manifest" href="/manifest.webmanifest">
+  <link rel="stylesheet" href="/site.css">
+  <script defer src="/app.js"></script>
+</head>
+<body>
+  <svg class="symbols" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
+    <symbol id="arrow" viewBox="0 0 24 24"><path d="M6 18 18 6M6 6h12v12"/></symbol>
+    <symbol id="download" viewBox="0 0 24 24"><path d="M12 3v12m-5-5 5 5 5-5M4 15v5h16v-5"/></symbol>
+    <symbol id="refresh" viewBox="0 0 24 24"><path d="M20 10a8 8 0 1 0-1.1 6.1M20 4v6h-6"/></symbol>
+    <symbol id="tick" viewBox="0 0 24 24"><path d="m5 12 5 5L20 6"/></symbol>
+    <symbol id="shield" viewBox="0 0 24 24"><path d="m12 2 8 3v6c0 5-4 9-8 11-4-2-8-6-8-11V5z"/><path d="m8 12 3 3 5-6"/></symbol>
+    <symbol id="db" viewBox="0 0 24 24"><ellipse cx="12" cy="5" rx="8" ry="3"/><path d="M4 5v14c0 4 16 4 16 0V5m-16 7c0 4 16 4 16 0"/></symbol>
+    <symbol id="bridge" viewBox="0 0 24 24"><path d="M2 15h20M6 20V5m12 15V5M2 11l4-4q6 12 12 0l4 4M10 12v3m4-3v3"/></symbol>
+    <symbol id="proxy" viewBox="0 0 24 24"><path d="M3 7h17l-4-4m5 14H4l4 4M7 7v4m10 2v4"/></symbol>
+    <symbol id="browser" viewBox="0 0 24 24"><rect x="2" y="4" width="20" height="16" rx="2"/><path d="M2 9h20m-16-2.5h.1m3 0h.1"/></symbol>
+  </svg>
+  <header class="hero">
+    <div class="wrap">
+      <nav aria-label="サービス">
+        <div class="brand"><img alt="" src="/favicon.svg" width="42" height="42"><span>MCP SERVER</span></div>
+        <div class="links">
+          <a href="https://github.com/TakashiSasaki/mnemosyne">GitHub <svg class="icon" aria-hidden="true"><use href="#arrow"/></svg></a>
+          <button id="install" class="install" hidden><svg class="icon" aria-hidden="true"><use href="#download"/></svg><span>インストール</span></button>
+        </div>
+      </nav>
+      <div class="intro">
+        <div class="headline"><h1 lang="en">Mnemosyne</h1><span class="badge" id="service" role="status">確認中</span></div>
+        <p>AI エージェントが記憶を保存し、<span>検索・共有できる MCP サーバーです。</span></p>
+      </div>
+    </div>
+  </header>
+  <main class="wrap">
+    <section class="panel" aria-labelledby="title">
+      <div class="bar">
+        <div class="title"><h2 id="title">バックアップ</h2><span id="state" class="badge" role="status">確認中</span></div>
+        <div class="actions">
+          <div class="zone" role="group" aria-label="日時の表示">
+            <button type="button" aria-pressed="true" data-zone="UTC">UTC</button>
+            <button type="button" aria-pressed="false" data-zone="JST">JST</button>
+          </div>
+          <button type="button" id="refresh" title="最新の状態を取得" aria-label="最新の状態を取得"><svg class="icon" aria-hidden="true"><use href="#refresh"/></svg></button>
+        </div>
+      </div>
+      <noscript>現在の状態を確認するには JavaScript を有効にしてください。</noscript>
+      <p id="notice" role="status" hidden></p>
+      <div class="metrics">
+        <div><h3>最終成功日時</h3><time id="last">—</time><div class="sub" id="tested"><svg class="icon" aria-hidden="true"><use href="#shield"/></svg><span>復元検証を確認中</span></div></div>
+        <div><h3>次回の予定</h3><time id="next">—</time><div class="sub" id="schedule">—</div></div>
+        <div><h3>合計保存容量</h3><div class="number"><span id="total">—</span> <span class="unit">MiB</span></div><div class="sub">圧縮後のファイル合計</div></div>
+      </div>
+      <div class="detail">
+        <section class="history" aria-labelledby="history-title">
+          <div class="row"><h3 id="history-title">本文の保存履歴</h3><span id="selected" aria-live="polite">—</span></div>
+          <div id="chart" role="group" aria-label="UTC 日付ごとの本文容量"></div>
+          <p id="chart-note">日付は UTC 基準です。</p>
+        </section>
+        <section aria-labelledby="breakdown">
+          <div class="row"><h3 id="breakdown">保存容量の内訳</h3><span>MiB</span></div>
+          <svg id="storage" viewBox="0 0 100 1" preserveAspectRatio="none" aria-hidden="true">
+            <rect class="body" width="0" height="1"/><rect class="vectors" width="0" height="1"/><rect class="sqlite" width="0" height="1"/>
+          </svg>
+          <dl class="items">
+            <div><dt><i class="body"></i>本文・共有キー・履歴</dt><dd id="body-days">—</dd><dd id="body">—</dd></div>
+            <div><dt><i class="vectors"></i>検索用ベクトル</dt><dd class="recent">—</dd><dd id="vectors">—</dd></div>
+            <div><dt><i class="sqlite"></i>復旧用 SQLite</dt><dd class="recent">—</dd><dd id="sqlite">—</dd></div>
+          </dl>
+        </section>
+      </div>
+    </section>
+    <div class="updated"><span id="asof" aria-live="polite">状態を取得しています</span></div>
+    <section class="sources" aria-labelledby="code">
+      <div class="row"><h2 id="code">ソースコード</h2><a href="https://github.com/TakashiSasaki/mnemosyne">TakashiSasaki/mnemosyne <svg class="icon" aria-hidden="true"><use href="#arrow"/></svg></a></div>
+      <div class="repos">
+        <a href="https://github.com/TakashiSasaki/mnemosyne/tree/fix/v4.0.0-kg-extraction-transactions">
+          <svg class="icon" aria-hidden="true"><use href="#db"/></svg><span>本体フォーク<small>Python Core</small></span><svg class="icon" aria-hidden="true"><use href="#arrow"/></svg>
+        </a>
+        <a href="https://github.com/TakashiSasaki/mnemosyne/tree/mcp-bridge">
+          <svg class="icon" aria-hidden="true"><use href="#bridge"/></svg><span>MCP ブリッジ<small>Go Bridge</small></span><svg class="icon" aria-hidden="true"><use href="#arrow"/></svg>
+        </a>
+        <a href="https://github.com/TakashiSasaki/mnemosyne/tree/mcp-bridge-openai-compat-proxy">
+          <svg class="icon" aria-hidden="true"><use href="#proxy"/></svg><span>互換プロキシ<small>OpenAI API</small></span><svg class="icon" aria-hidden="true"><use href="#arrow"/></svg>
+        </a>
+        <a href="https://github.com/TakashiSasaki/mnemosyne/tree/site">
+          <svg class="icon" aria-hidden="true"><use href="#browser"/></svg><span>このサイト<small>Web / PWA</small></span><svg class="icon" aria-hidden="true"><use href="#arrow"/></svg>
+        </a>
+      </div>
+    </section>
+  </main>
+  <dialog id="guide" aria-labelledby="guide-title">
+    <img src="/favicon.svg" alt="" width="48" height="48">
+    <h2 id="guide-title">Mnemosyne をインストール</h2>
+    <p id="instructions"></p>
+    <p>ホーム画面やアプリ一覧から、稼働状況をすぐに確認できます。</p>
+    <form method="dialog"><button>閉じる</button></form>
+  </dialog>
+</body>
+</html>

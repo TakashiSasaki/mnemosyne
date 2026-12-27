@@ -1,0 +1,27 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 820 350" fill="none">
+  <defs>
+    <linearGradient id="ink"><stop stop-color="#67eac6" stop-opacity="0"/><stop offset=".26" stop-color="#4ecab0"/><stop offset=".54" stop-color="#85ecc0"/><stop offset=".8" stop-color="#60c4d7"/><stop offset="1" stop-color="#269083" stop-opacity="0"/></linearGradient>
+    <pattern id="grid" width="24" height="24" patternUnits="userSpaceOnUse"><circle cx="2" cy="2" r="1" fill="#b9fce6" opacity=".14"/></pattern>
+    <radialGradient id="glow"><stop stop-color="#ffd692" stop-opacity=".85"/><stop offset=".22" stop-color="#ffd692" stop-opacity=".22"/><stop offset="1" stop-color="#ffd692" stop-opacity="0"/></radialGradient>
+    <g id="star"><circle r="24" fill="url(#glow)"/><circle r="4" fill="#ffcd8e"/><circle r="8.5" stroke="#ffd99d" opacity=".6"/></g>
+    <path id="strand" d="M0 212C160 210 174 40 306 97S474 328 588 162 761 52 851 50"/>
+    <g id="weave">
+      <use href="#strand"/><use href="#strand" transform="translate(0 6) skewX(-1.7)"/>
+      <use href="#strand" transform="translate(0 12) skewX(-3.4)"/><use href="#strand" transform="translate(0 18) skewX(-5.1)"/>
+      <use href="#strand" transform="translate(0 24) skewX(-6.8)"/><use href="#strand" transform="translate(0 30) skewX(-8.5)"/>
+    </g>
+  </defs>
+  <rect width="810" height="350" fill="url(#grid)"/>
+  <g stroke="url(#ink)" stroke-width="1.1">
+    <use href="#weave" opacity=".65"/>
+    <use href="#weave" transform="matrix(1 0 -.18 1 0 36)" opacity=".54"/>
+    <use href="#weave" transform="matrix(1 0 -.36 1 0 72)" opacity=".4"/>
+    <use href="#weave" transform="matrix(1 0 -.54 1 0 108)" opacity=".3"/>
+    <use href="#weave" transform="matrix(1 0 -.72 1 0 144)" opacity=".17"/>
+    <use href="#weave" transform="matrix(1 -.05 0 -.82 24 371)" opacity=".52"/>
+    <use href="#weave" transform="matrix(1 -.05 -.18 -.82 24 342)" opacity=".31"/>
+    <use href="#weave" transform="matrix(1 -.05 -.36 -.82 24 313)" opacity=".18"/>
+  </g>
+  <use href="#star" x="306" y="97"/><use href="#star" x="588" y="162"/>
+  <g fill="#d3fbe7"><circle cx="222" cy="258" r="3"/><circle cx="312" cy="182" r="3"/><circle cx="516" cy="146" r="3"/><circle cx="390" cy="261" r="2.5"/><circle cx="619" cy="92" r="2.5"/></g>
+</svg>
