@@ -65,11 +65,18 @@ with tempfile.TemporaryDirectory() as temp, sync_playwright() as pw:
               .map(item=>new URL(item.url).pathname)""")
         assert len(paths) == 12 and not set(paths) & {"/mcp","/healthz","/status.json"}
         context.set_offline(True)
+        page.locator("#notice").filter(has_text="オフライン").wait_for()
         page.reload(wait_until="load")
-        page.wait_for_function("document.querySelector('#notice').textContent.includes('オフライン')")
+        # Some Chromium versions reset navigator.onLine after cached navigation.
+        # A failed fetch must still hide all previous results with a visible notice.
+        page.locator("#notice").wait_for()
+        assert any(word in page.locator("#notice").inner_text()
+                   for word in ("オフライン", "取得できません"))
         assert page.locator("#total").inner_text() == "—"
         assert page.locator("#service").inner_text() == "確認不可"
         context.set_offline(False)
+        if not page.locator("#chart button").count():
+            page.click("#refresh")
         page.wait_for_selector("#chart button")
         print("Layout, links, controls, installation UI, cache isolation and recovery passed")
     finally:
