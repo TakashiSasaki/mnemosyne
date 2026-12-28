@@ -3,6 +3,7 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
@@ -16,6 +17,7 @@ import (
 	"time"
 
 	"github.com/TakashiSasaki/mnemosyne-mcp-bridge/internal/bridge"
+	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
 // The Makefile supplies these when Go's automatic VCS stamping is unavailable
@@ -62,6 +64,7 @@ func run() error {
 	probeTimeout := flag.Duration("backend-probe-timeout", 5*time.Second, "deadline for a backend ping")
 	serverName := flag.String("server-name", "mnemosyne-mcp-bridge", "MCP server identity advertised to clients")
 	serverTitle := flag.String("server-title", "Mnemosyne Memory Bridge", "human-readable MCP server display title")
+	serverIconsFile := flag.String("server-icons-file", "", "JSON array of public MCP server icons")
 	serverWebsite := flag.String("server-website-url", "", "public website advertised in MCP server metadata")
 	defaultAuthor := flag.String("default-author", "", "optional fallback author attribution for memory writes")
 	recallCap := flag.Int("recall-cap", bridge.DefaultRecallCap, "upstream recall content cap in characters (should match MNEMOSYNE_RECALL_CONTENT_CAP)")
@@ -84,6 +87,16 @@ func run() error {
 	if err != nil || net.ParseIP(host) == nil || !net.ParseIP(host).IsLoopback() {
 		return errors.New("listen address must use a loopback IP and port")
 	}
+	var serverIcons []mcp.Icon
+	if *serverIconsFile != "" {
+		data, err := os.ReadFile(*serverIconsFile)
+		if err != nil {
+			return fmt.Errorf("read server icons: %w", err)
+		}
+		if err := json.Unmarshal(data, &serverIcons); err != nil {
+			return fmt.Errorf("parse server icons: %w", err)
+		}
+	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 	b, err := bridge.New(ctx, bridge.Config{
@@ -97,6 +110,7 @@ func run() error {
 		ProbeTimeout:         *probeTimeout,
 		ServerName:           *serverName,
 		ServerTitle:          *serverTitle,
+		ServerIcons:          serverIcons,
 		ServerWebsiteURL:     *serverWebsite,
 		DefaultAuthor:        *defaultAuthor,
 		RecallCap:            *recallCap,
