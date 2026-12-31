@@ -289,3 +289,112 @@ def test_compare_and_swap_serializes_two_writers(mem):
     assert _get(mem)["version"] == 2
     assert len(_get(mem)["history"]) == 2
     assert mem.conn.execute("SELECT count(*) FROM working_memory").fetchone()[0] == 1
+
+
+@pytest.mark.parametrize("failures", [0, 1, 2])
+def test_embedding_never_retries_under_writer_lock(mem, monkeypatch, failures):
+    import numpy as np
+
+    calls = []
+    locks = []
+
+    def embed(texts):
+        calls.append(texts)
+        with closing(sqlite3.connect(mem.db_path, timeout=0)) as other:
+            other.execute("BEGIN IMMEDIATE")
+            locks.append(mem.conn.in_transaction)
+        if len(calls) <= failures:
+            raise RuntimeError("simulated failure")
+        return np.ones((1, beam._embeddings.EMBEDDING_DIM), dtype=np.float32)
+
+    monkeypatch.setattr(beam._embeddings, "available", lambda: True)
+    monkeypatch.setattr(beam._embeddings, "embed", embed)
+    mid = _put(mem)["memory_id"]
+    assert _put(mem)["revision_status"] == "unchanged"
+    assert _put(mem, "late", expected_version=0)["error_code"] == "VERSION_CONFLICT"
+    attempts = min(failures + 1, 2)
+    assert calls == [["Surface meta: original note"]] * attempts
+    assert locks == [False] * attempts
+    row = mem.conn.execute("SELECT model FROM memory_embeddings WHERE memory_id=?", (mid,)).fetchone()
+    if failures < 2:
+        assert row[0] == beam._embeddings._DEFAULT_MODEL
+        if beam._wm_vec_available(mem.conn):
+            assert beam.vec_working_coverage(mem.conn)["missing_vec_working_rows"] == 0
+    else:
+        assert row is None
+        assert _get(mem)["memory_id"] == mid
+
+
+def test_recheck_version_after_embedding_race(mem, monkeypatch):
+    import numpy as np
+
+    original = _put(mem)["memory_id"]
+    winners = []
+
+    def compete():
+        writer = Mnemosyne(session_id="mcp_default", db_path=mem.db_path)
+        try:
+            winners.append(_put(writer, "winner", expected_version=1))
+        finally:
+            writer.conn.close()
+
+    def embed(texts):
+        if texts == ["Surface meta: stale candidate"]:
+            with ThreadPoolExecutor(max_workers=1) as pool:
+                pool.submit(compete).result(timeout=10)
+        return np.ones((1, beam._embeddings.EMBEDDING_DIM), dtype=np.float32)
+
+    monkeypatch.setattr(beam._embeddings, "available", lambda: True)
+    monkeypatch.setattr(beam._embeddings, "embed", embed)
+    stale = _put(mem, "stale candidate", expected_version=1, expected_memory_id=original)
+    assert len(winners) == 1 and winners[0]["version"] == 2
+    assert stale["error_code"] == "VERSION_CONFLICT" and stale["current_version"] == 2
+    assert _get(mem)["memory"]["body"] == "winner"
+    for table in ("working_memory", "memories", "memory_embeddings", "shared_revisions"):
+        assert mem.conn.execute(f"SELECT count(*) FROM {table}").fetchone()[0] == (
+            2 if table == "shared_revisions" else 1
+        )
+
+
+def test_rejected_and_blob_content_never_sent_or_persisted(mem, monkeypatch, tmp_path):
+    from mnemosyne.core import content_sanitizer, filters
+
+    monkeypatch.setenv("MNEMOSYNE_BLOB_DIR", str(tmp_path / "blobs"))
+    monkeypatch.setattr(beam._embeddings, "available", lambda: True)
+    monkeypatch.setattr(beam._embeddings, "embed", lambda texts: pytest.fail("unexpected embedding"))
+    with monkeypatch.context() as patch:
+        patch.setattr(filters, "admit_memory_write", lambda *a, **kw: (False, None))
+        assert _put(mem)["status"] == "filtered"
+    with monkeypatch.context() as patch:
+        patch.setattr(filters, "admit_memory_metadata", lambda *a, **kw: False)
+        assert _put(mem)["status"] == "filtered"
+    monkeypatch.setattr(content_sanitizer, "SIZE_HARD_CAP", 10)
+    with pytest.raises(ValueError, match="inline content"):
+        _put(mem)
+    assert not (tmp_path / "blobs").exists()
+    assert not _get(mem)["found"]
+
+
+def test_prepared_embedding_storage_retry_reuses_result(mem, monkeypatch):
+    import numpy as np
+
+    attempts = []
+    provider = []
+    original = beam._store_working_embedding
+
+    def fail_once(conn, mid, vector, **kwargs):
+        attempts.append(mid)
+        if len(attempts) == 1:
+            raise sqlite3.OperationalError("synthetic retry")
+        return original(conn, mid, vector, **kwargs)
+
+    def embed(texts):
+        provider.append(texts)
+        return np.ones((1, beam._embeddings.EMBEDDING_DIM), dtype=np.float32)
+
+    monkeypatch.setattr(beam, "_store_working_embedding", fail_once)
+    monkeypatch.setattr(beam._embeddings, "available", lambda: True)
+    monkeypatch.setattr(beam._embeddings, "embed", embed)
+    mid = _put(mem)["memory_id"]
+    assert attempts == [mid, mid] and len(provider) == 1
+    assert mem.conn.execute("SELECT 1 FROM memory_embeddings WHERE memory_id=?", (mid,)).fetchone()

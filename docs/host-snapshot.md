@@ -11,7 +11,7 @@
 
 Snapshot creation detects the table in the default store. If the table is absent, the legacy key file must exist. If the table is present, the legacy key file and its WAL, SHM and journal must be absent. The tool stops on an ambiguous or incomplete layout. It never creates a missing key database. Keep the complete pre-migration data directory separate during cutover.
 
-The revision digest covers every column of live, superseded and explicitly forgotten revisions, ordered by `(key, version)`. Verification checks the revision columns, primary key, partial unique key index and version ordering. Each key can have at most one current revision. A current revision must have the highest version, a nonempty `current_memory_id` and an ownership flag. A key with no remaining current revision still contributes its history to the digest. A missing memory target remains reserved and contributes to the diagnostics.
+The revision digest covers every column of live, superseded and explicitly forgotten revisions, ordered by `(key, version)`. Verification checks the revision columns, primary key, partial unique key index and version ordering. Snapshot creation, restore and the private MCP catalog all check that the unique index on `key` applies to `WHERE superseded_at IS NULL`. A different condition can leave future writes unprotected even while the current data has no duplicates. Each key can have at most one current revision. A current revision must have the highest version, a nonempty `current_memory_id` and an ownership flag. A key with no remaining current revision still contributes its history to the digest. A missing memory target remains reserved and contributes to the diagnostics.
 
 Restore verifies the file set for the declared format, file checksums, SQLite integrity, counts, ordered digests and diagnostic values in a new directory. A format 1 restore preserves the separate key database. Use the offline migration to convert a verified format 1 backup before activating it with the embedded writer. A format 2 restore needs no key sidecar.
 
@@ -66,7 +66,12 @@ and compares the full ordered digests against the old manifest. It rejects
 unrepresentable differences and keys still in the separate surface store.
 The historical ID and the current reference may differ. Check the reported
 `missing_or_changed_targets` before activation. A missing target remains
-reserved. Do not derive a new slot from arbitrary user-provided metadata.
+reserved. The migration check uses the MCP default session and global scope,
+looking in working memory first and falling back to episodic memory only when
+the working row is invisible or absent. The snapshot diagnostics above still
+count physical references for compatibility. An inconsistent legacy projection
+reports the affected table names without disclosing notes or keys. Do not derive
+a new slot from arbitrary user-provided metadata.
 
 3. Snapshot the converted directory and verify a format 2 restore before
    activation. Keep all non-database configuration, external blobs and

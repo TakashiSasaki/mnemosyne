@@ -87,26 +87,9 @@ def _rows_digest(rows):
 
 
 def _revision_state(conn):
-    # Reject an incomplete migration or an ambiguous active revision. A missing
-    # memory target remains a reserved key and is reported in diagnostics.
-    columns = {r[1]: r[5] for r in conn.execute("PRAGMA table_info(shared_revisions)")}
-    required = {
-        "key", "version", "memory_id", "kind", "content", "body", "importance", "veracity",
-        "metadata_json", "written_by", "created_at", "superseded_at", "superseded_by_version",
-        "superseded_by_memory_id", "current_memory_id", "owned_memory_id", "slot_author",
-        "updated_by", "slot_created_at",
-    }
-    if not required <= columns.keys():
-        raise ValueError("missing shared revision columns")
-    primary = {name: pos for name, pos in columns.items() if pos}
-    unique_current = conn.execute("""
-        SELECT 1 FROM pragma_index_list('shared_revisions') AS idx
-        WHERE idx."unique"=1 AND idx.partial=1
-          AND (SELECT count(*) FROM pragma_index_info(idx.name))=1
-          AND (SELECT name FROM pragma_index_info(idx.name))='key'
-    """).fetchone()
-    if primary != {"key": 1, "version": 2} or not unique_current:
-        raise ValueError("missing shared revision key constraints")
+    from mnemosyne.host_shared import verify_revision_schema
+
+    verify_revision_schema(conn)
     if conn.execute("""
         SELECT 1 FROM shared_revisions GROUP BY key
         HAVING key IS NULL OR key='' OR min(version)<1 OR sum(typeof(version)<>'integer')>0

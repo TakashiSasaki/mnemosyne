@@ -603,7 +603,8 @@ class Mnemosyne:
                  memory_type: str = None,
                  dedupe: bool = True,
                  _write_kind: object = "public",
-                 _pin_on_insert: bool = False) -> Optional[str]:
+                 _pin_on_insert: bool = False,
+                 _prepared_embeddings=None) -> Optional[str]:
         """
         Store a memory directly to SQLite.
         Writes to both BEAM working_memory and legacy memories table.
@@ -697,6 +698,7 @@ class Mnemosyne:
                 _write_policy=policy,
                 _write_policy_content=content,
                 _pin_on_insert=_pin_on_insert,
+                _prepared_embeddings=_prepared_embeddings,
             )
             if memory_id is None:
                 return None
@@ -716,12 +718,16 @@ class Mnemosyne:
             # a successful API call here would send every document chunk twice.
             # A missing vector (including a failed first pass) or a model
             # change on a deduplicated write still needs the fallback.
-            if _embeddings.available() and cursor.execute(
+            # Reuse a prepared vector on a local storage retry. Never retry
+            # the provider while a keyed write holds the transaction.
+            prepared = _prepared_embeddings is not None
+            can_store = len(_prepared_embeddings) == 1 if prepared else _embeddings.available()
+            if can_store and cursor.execute(
                 "SELECT 1 FROM memory_embeddings WHERE memory_id = ? AND model = ?",
                 (memory_id, _embeddings._DEFAULT_MODEL),
             ).fetchone() is None:
                 try:
-                    vec = _embeddings.embed([_content])
+                    vec = _prepared_embeddings if prepared else _embeddings.embed([_content])
                 except Exception as exc:
                     logger.warning(
                         "fallback embedding generation failed for %s (%s)",

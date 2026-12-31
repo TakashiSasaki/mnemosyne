@@ -10,16 +10,16 @@ from mnemosyne import host_snapshot as snapshots
 from mnemosyne import mcp_tools
 
 
-def legacy(tmp_path, *, changed=False):
+def legacy(tmp_path, *, changed=False, working=("本文", "mcp_default", "session"), episodic=None):
     data = tmp_path / "data"
     for rel in (snapshots.MEMORY, snapshots.SHARED, "banks/demo/mnemosyne.db"):
         path = data / rel
         path.parent.mkdir(parents=True, exist_ok=True)
         with closing(sqlite3.connect(path)) as db, db:
-            db.execute("CREATE TABLE working_memory(id TEXT PRIMARY KEY,content TEXT)")
-            db.execute("CREATE TABLE episodic_memory(id TEXT PRIMARY KEY,content TEXT)")
-            if rel == snapshots.MEMORY:
-                db.execute("INSERT INTO working_memory VALUES('live','本文')")
+            for table, row in (("working_memory", working), ("episodic_memory", episodic)):
+                db.execute(f"CREATE TABLE {table}(id TEXT PRIMARY KEY,content TEXT,session_id TEXT,scope TEXT)")
+                if rel == snapshots.MEMORY and row is not None:
+                    db.execute(f"INSERT INTO {table} VALUES('live',?,?,?)", row)
     with closing(sqlite3.connect(data / snapshots.KEYS)) as db, db:
         db.executescript("""
             CREATE TABLE shared_key_slots(
@@ -62,14 +62,35 @@ def test_migration_preserves_all_fields_and_v2_restores(tmp_path):
     assert migration.verify(tmp_path / "restored", manifest) == stats
     with closing(sqlite3.connect(new / snapshots.MEMORY)) as db, db:
         db.execute("UPDATE shared_revisions SET written_by='other' WHERE key='forgot'")
-    with pytest.raises(ValueError, match="fields differ"):
+    with pytest.raises(ValueError, match=r"fields differ \(shared_key_history\)"):
         migration.verify(new, manifest)
+
+
+@pytest.mark.parametrize(("working", "episodic", "mismatches"), [
+    (("changed", "mcp_default", "session"), ("本文", "other", "global"), 1),
+    (("本文", "other", "global"), ("changed", "mcp_default", "session"), 0),
+    (("本文", "other", "session"), None, 1),
+    (None, ("本文", "other", "session"), 1),
+    (("changed", "other", "session"), ("本文", "mcp_default", "session"), 0),
+    (None, ("本文", "other", "global"), 0),
+    (None, None, 1),
+])
+def test_migration_verifies_visible_working_before_episodic(tmp_path, working, episodic, mismatches):
+    source = legacy(tmp_path, working=working, episodic=episodic)
+    # Historic format-1 snapshots may predate the diagnostics field.
+    manifest_path = source / "manifest.json"
+    manifest = json.loads(manifest_path.read_bytes())
+    del manifest["shared_key_diagnostics"]
+    manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+    stats = migration.migrate(source, tmp_path / "new")
+    assert stats["missing_or_changed_targets"] == mismatches
 
 
 def test_inconsistent_v1_aborts_without_publication(tmp_path):
     source = legacy(tmp_path, changed=True)
-    with pytest.raises(ValueError, match="losslessly"):
+    with pytest.raises(ValueError, match=r"losslessly \(shared_key_slots\)$") as exc:
         migration.migrate(source, tmp_path / "new")
+    assert "diverged" not in str(exc.value) and "本文" not in str(exc.value)
     assert not (tmp_path / "new").exists()
     snapshots.restore(source, tmp_path / "original")
     with pytest.raises(FileExistsError):
@@ -128,3 +149,15 @@ def test_backend_error_is_sanitized():
     result = api.call(api.GET, {"key": "k", "include_history": True, "include_content": True}, failed)
     assert result["error_code"] == "SHARED_READ_FAILED"
     assert "should not surface" not in repr(result)
+
+
+def test_invalid_current_constraint_prevents_advertising_keys(tmp_path, monkeypatch):
+    data = tmp_path / "legacy-converted"
+    migration.migrate(legacy(tmp_path), data)
+    monkeypatch.setenv("MNEMOSYNE_DATA_DIR", str(data))
+    assert len(api.definitions()) == 2
+    with closing(sqlite3.connect(data / snapshots.MEMORY)) as db, db:
+        db.execute("DROP INDEX shared_revisions_current")
+        db.execute("CREATE UNIQUE INDEX wrong ON shared_revisions(key) WHERE version=1")
+    with pytest.raises(sqlite3.OperationalError, match="host_migrate_keys"):
+        api.definitions()

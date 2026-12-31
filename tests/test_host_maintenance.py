@@ -524,6 +524,50 @@ def test_snapshot_embedded_revisions_roundtrip_and_verification(tmp_path, caplog
     assert not (tmp_path / "corrupt").exists()
 
 
+def test_snapshot_accepts_equivalent_live_index_among_candidates(tmp_path):
+    root = tmp_path / "data"
+    original, _ = _embedded_snapshot_store(root)
+    with closing(sqlite3.connect(original)) as db, db:
+        db.executescript("""
+            DROP INDEX live_key;
+            CREATE UNIQUE INDEX renamed ON shared_revisions(key)
+                where ("superseded_at" is
+                       null);
+            CREATE UNIQUE INDEX unrelated ON shared_revisions(key) WHERE version=2;
+        """)
+    host_snapshot.snapshot(root, tmp_path / "archive", tmp_path / "lock", timeout=2)
+    host_snapshot.restore(tmp_path / "archive", tmp_path / "restored")
+
+
+@pytest.mark.parametrize("predicate", [
+    "superseded_at IS NOT NULL",
+    "superseded_at IS NULL AND version > 1",
+    "superseded_at IS NULL OR version > 2",
+    "version = 1 /* WHERE superseded_at IS NULL */",
+])
+def test_snapshot_and_restore_reject_wrong_live_index(tmp_path, predicate):
+    root = tmp_path / "data"
+    original, _ = _embedded_snapshot_store(root)
+    archive = tmp_path / "archive"
+    host_snapshot.snapshot(root, archive, tmp_path / "lock", timeout=2)
+    for db_path in (original, archive / host_snapshot.MEMORY):
+        with closing(sqlite3.connect(db_path)) as db, db:
+            db.execute("DROP INDEX live_key")
+            db.execute(f"CREATE UNIQUE INDEX live_key ON shared_revisions(key) WHERE {predicate}")
+    with pytest.raises(ValueError, match="revision key constraints"):
+        host_snapshot.snapshot(root, tmp_path / "bad", tmp_path / "lock", timeout=2)
+    assert not (tmp_path / "bad").exists()
+
+    # A changed file checksum must not mask the missing constraint on restore.
+    manifest_path = archive / "manifest.json"
+    manifest = json.loads(manifest_path.read_bytes())
+    manifest["files"]["mnemosyne.db"] = host_snapshot._file_hash(archive / host_snapshot.MEMORY)
+    manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+    with pytest.raises(ValueError, match="revision key constraints"):
+        host_snapshot.restore(archive, tmp_path / "restored")
+    assert not (tmp_path / "restored").exists()
+
+
 @pytest.mark.parametrize("error", ["missing", "both", "wal", "incomplete", "duplicate", "stale", "target", "owner"])
 def test_snapshot_rejects_ambiguous_or_broken_revision_layouts(tmp_path, error):
     root = tmp_path / "data"

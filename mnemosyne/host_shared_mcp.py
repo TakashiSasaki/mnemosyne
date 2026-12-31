@@ -34,9 +34,17 @@ def enabled():
 
 def definitions():
     """Do not advertise key support if the offline initialization was skipped."""
+    from mnemosyne.host_shared import verify_revision_schema
+
     db = (default_data_dir() / "mnemosyne.db").resolve()
-    with closing(sqlite3.connect(db.as_uri() + "?mode=ro", uri=True)) as conn:
-        conn.execute("SELECT key, version, current_memory_id FROM shared_revisions LIMIT 0")
+    try:
+        with closing(sqlite3.connect(db.as_uri() + "?mode=ro", uri=True)) as conn:
+            verify_revision_schema(conn)
+    except (sqlite3.Error, ValueError) as exc:
+        raise sqlite3.OperationalError(
+            "Invalid shared revision database. Check the data path and verify the "
+            "offline migration with mnemosyne.host_migrate_keys before enabling shared keys."
+        ) from exc
     return [
         {"name": name, "description": description,
          "input_schema": {"type": "object", "additionalProperties": False,

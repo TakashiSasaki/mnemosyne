@@ -6,8 +6,10 @@ bridge's immutable history, including the original IDs before bank migration.
 Only current_memory_id identifies the live row in the default bank.
 """
 
+from dataclasses import dataclass
 from datetime import datetime, timezone
 import json
+import logging
 import re
 import sqlite3
 
@@ -51,11 +53,50 @@ def ensure_schema(conn: sqlite3.Connection) -> None:
     """)
 
 
+def _current_revision_predicate(sql):
+    # SQLite's index pragmas say whether a predicate exists, but not which
+    # revisions it covers. Only accept the full current-row predicate.
+    parts = re.split(r"\bWHERE\b", sql, maxsplit=1, flags=re.IGNORECASE | re.ASCII)
+    if len(parts) != 2:
+        return False
+    predicate = parts[1].strip()
+    while predicate.startswith("(") and predicate.endswith(")"):
+        predicate = predicate[1:-1].strip()
+    return re.fullmatch(
+        r'(?:superseded_at|"superseded_at"|\[superseded_at\]|`superseded_at`)\s+IS\s+NULL',
+        predicate, flags=re.IGNORECASE | re.ASCII,
+    ) is not None
+
+
+def verify_revision_schema(conn):
+    """Check the columns and constraints required for atomic keyed writes."""
+    columns = {r[1]: r[5] for r in conn.execute("PRAGMA table_info(shared_revisions)")}
+    required = {
+        "key", "version", "memory_id", "kind", "content", "body", "importance", "veracity",
+        "metadata_json", "written_by", "created_at", "superseded_at", "superseded_by_version",
+        "superseded_by_memory_id", "current_memory_id", "owned_memory_id", "slot_author",
+        "updated_by", "slot_created_at",
+    }
+    if not required <= columns.keys():
+        raise ValueError("missing shared revision columns")
+    primary = {name: pos for name, pos in columns.items() if pos}
+    candidates = conn.execute("""
+        SELECT schema.sql FROM pragma_index_list('shared_revisions') AS idx
+        JOIN sqlite_master AS schema ON schema.type='index' AND schema.name=idx.name
+        WHERE idx."unique"=1 AND idx.partial=1
+          AND (SELECT count(*) FROM pragma_index_info(idx.name))=1
+          AND (SELECT name FROM pragma_index_info(idx.name))='key'
+    """)
+    unique_current = any(_current_revision_predicate(sql) for (sql,) in candidates)
+    if primary != {"key": 1, "version": 2} or not unique_current:
+        raise ValueError("missing shared revision key constraints")
+
+
 def _now() -> str:
     return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
-def _installed(conn: sqlite3.Connection) -> bool:
+def shared_keys_installed(conn: sqlite3.Connection) -> bool:
     return conn.execute(
         "SELECT 1 FROM main.sqlite_master WHERE type='table' AND name='shared_revisions'"
     ).fetchone() is not None
@@ -63,7 +104,7 @@ def _installed(conn: sqlite3.Connection) -> bool:
 
 def is_current_memory(conn: sqlite3.Connection, memory_id: str) -> bool:
     """Ordinary writes also run on banks without the optional shared schema."""
-    return _installed(conn) and conn.execute(
+    return shared_keys_installed(conn) and conn.execute(
         "SELECT 1 FROM shared_revisions WHERE current_memory_id=? AND superseded_at IS NULL",
         (memory_id,),
     ).fetchone() is not None
@@ -71,7 +112,7 @@ def is_current_memory(conn: sqlite3.Connection, memory_id: str) -> bool:
 
 def retire_deleted(conn: sqlite3.Connection, memory_id: str) -> None:
     """Close every matching key within an explicit deletion's transaction."""
-    if not _installed(conn):
+    if not shared_keys_installed(conn):
         return
     conn.execute("""
         UPDATE shared_revisions SET superseded_at=?, current_memory_id=NULL
@@ -244,79 +285,145 @@ def shared_get(mem, args: dict) -> dict:
         return result
 
 
-def shared_remember(mem, args: dict) -> dict:
-    """Publish a revision and retire the previous owned row as one write."""
+@dataclass(frozen=True)
+class _Publication:
+    slot: sqlite3.Row | None
+    live: dict | None
+    next_version: int
+    author: str
+    editor: str
+    metadata: dict
+    encoded: str
+
+
+def _plan_write(mem, args):
+    """Return a terminal response or the publication for this snapshot."""
     key = args["key"]
     conn = mem.conn
-    with _transaction(mem, write=True):
-        slot, live, reason = _resolve(mem, key)
-        version = slot["version"] if slot else 0
-        previous = slot["current_memory_id"] if slot else ""
-        for field, actual in (("expected_version", version), ("expected_memory_id", previous)):
-            if field in args and args[field] != actual:
-                return _conflict(key, slot, reason, write=True, field=field, expected=args[field])
-        if slot and not live:
-            return _conflict(key, slot, reason, write=True)
-        response = {"status": "stored", "bank": "default", "key": key}
-        if slot and (slot["content"], slot["kind"]) == (args["content"], args["kind"]):
-            return dict(response, revision_status="unchanged", memory_id=previous, version=version)
+    slot, live, reason = _resolve(mem, key)
+    version = slot["version"] if slot else 0
+    previous = slot["current_memory_id"] if slot else ""
+    for field, actual in (("expected_version", version), ("expected_memory_id", previous)):
+        if field in args and args[field] != actual:
+            return _conflict(key, slot, reason, write=True, field=field, expected=args[field])
+    if slot and not live:
+        return _conflict(key, slot, reason, write=True)
+    response = {"status": "stored", "bank": "default", "key": key}
+    if slot and (slot["content"], slot["kind"]) == (args["content"], args["kind"]):
+        return dict(response, revision_status="unchanged", memory_id=previous, version=version)
 
-        # MAX also counts forgotten revisions. expected_version=0 means that
-        # there is no current entry, even when the next version exceeds 1.
-        latest = conn.execute(
-            "SELECT COALESCE(MAX(version),0) FROM shared_revisions WHERE key=?", (key,)
-        ).fetchone()[0]
-        if slot and version != latest:
-            raise sqlite3.IntegrityError("current revision is older than its history")
-        next_version = latest + 1
-        author = (slot and slot["slot_author"]) or args["author"]
-        editor = args["updated_by"] or args["author"]
-        metadata = dict(args["metadata"], shared_key=key, shared_version=next_version)
-        if author:
-            metadata["written_by"] = author
-        if slot and editor:
-            metadata["updated_by"] = editor
-        encoded = json.dumps(metadata, allow_nan=False, ensure_ascii=False,
-                             sort_keys=True, separators=(",", ":"))
-        mid = mem.remember(
-            args["content"], source="surface_manual", scope="global",
-            importance=args["importance"], veracity=args["veracity"], metadata=metadata,
-            dedupe=False, _pin_on_insert=True,
-        )
-        if mid is None:
+    # MAX also counts forgotten revisions. expected_version=0 means that
+    # there is no current entry, even when the next version exceeds 1.
+    latest = conn.execute(
+        "SELECT COALESCE(MAX(version),0) FROM shared_revisions WHERE key=?", (key,)
+    ).fetchone()[0]
+    if slot and version != latest:
+        raise sqlite3.IntegrityError("current revision is older than its history")
+    next_version = latest + 1
+    author = (slot and slot["slot_author"]) or args["author"]
+    editor = args["updated_by"] or args["author"]
+    metadata = dict(args["metadata"], shared_key=key, shared_version=next_version)
+    if author:
+        metadata["written_by"] = author
+    if slot and editor:
+        metadata["updated_by"] = editor
+    encoded = json.dumps(metadata, allow_nan=False, ensure_ascii=False,
+                         sort_keys=True, separators=(",", ":"))
+    return _Publication(slot, live, next_version, author, editor, metadata, encoded)
+
+
+def _prepare_embeddings(content):
+    from mnemosyne.core import embeddings
+
+    # Retain the wrapper's single retry on generation failure. An empty
+    # batch leaves the note searchable by text and eligible for backfill.
+    if embeddings.available():
+        for _ in range(2):
+            try:
+                vectors = embeddings.embed([content])
+                if vectors is not None and len(vectors) == 1:
+                    return vectors
+            except Exception as exc:
+                logging.getLogger(__name__).warning("Shared embedding failed (%s)", type(exc).__name__)
+    return ()
+
+
+def shared_remember(mem, args: dict) -> dict:
+    """Embed admitted content outside the writer lock, then recheck and publish."""
+    from mnemosyne.core.content_sanitizer import sanitize_content
+    from mnemosyne.core.filters import admit_memory_metadata, admit_memory_write, write_policy_operation
+
+    with write_policy_operation() as policy:
+        with _transaction(mem):
+            initial = _plan_write(mem, args)
+        if not isinstance(initial, _Publication):
+            return initial
+
+        # No provider calls for rejected writes or content that would be
+        # replaced by a blob stub. The normal policy checks run again at save.
+        if (not admit_memory_write(args["content"], policy=policy)[0]
+                or not admit_memory_metadata(initial.metadata, policy=policy)):
             return {"status": "filtered", "bank": "default"}
-        # Never publish an unsanitized snapshot or a dangling ID.
-        saved = mem.get(mid)
-        if not saved or saved["content"] != args["content"]:
-            raise ValueError("shared memory content was not stored verbatim")
+        sanitize_content(args["content"], allow_blob=False)
+        vectors = _prepare_embeddings(args["content"])
 
-        now = _now()
-        if slot:
-            retired = conn.execute("""
-                UPDATE shared_revisions
-                SET superseded_at=?, superseded_by_version=?, superseded_by_memory_id=?,
-                    current_memory_id=NULL
-                WHERE key=? AND version=? AND superseded_at IS NULL
-            """, (now, next_version, mid, key, version))
-            if retired.rowcount != 1:
-                raise sqlite3.IntegrityError("failed to close previous shared revision")
-            response.update(previous_version=version, previous_memory_id=previous)
-        added = conn.execute("""
-            INSERT INTO shared_revisions (
-                key, version, memory_id, kind, content, body, importance, veracity,
-                metadata_json, written_by, created_at, current_memory_id,
-                owned_memory_id, slot_author, updated_by, slot_created_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?)
-        """, (key, next_version, mid, args["kind"], args["content"], args["body"],
-              args["importance"], args["veracity"], encoded,
-              editor or author, now, mid, author, editor, slot["slot_created_at"] if slot else now))
-        if added.rowcount != 1:
-            raise sqlite3.IntegrityError("failed to insert shared revision")
+        # Nothing from the first read determines ownership or version here.
+        # Only the embedding depends exclusively on the submitted text.
+        with _transaction(mem, write=True):
+            plan = _plan_write(mem, args)
+            if not isinstance(plan, _Publication):
+                return plan
+            return _publish(mem, args, plan, vectors)
 
-        if (slot and slot["owned_memory_id"] and previous != mid
-                and (_metadata(live) or {}).get("shared_key") == key
-                and not is_current_memory(conn, previous)):
-            if not mem.forget(previous):
-                raise sqlite3.IntegrityError("failed to retire previous shared memory")
-        return dict(response, revision_status="updated" if slot else "created",
-                    memory_id=mid, version=next_version)
+
+def _publish(mem, args, plan, vectors):
+    key = args["key"]
+    conn = mem.conn
+    slot, live = plan.slot, plan.live
+    version = slot["version"] if slot else 0
+    previous = slot["current_memory_id"] if slot else ""
+    next_version = plan.next_version
+    author, editor = plan.author, plan.editor
+    response = {"status": "stored", "bank": "default", "key": key}
+    mid = mem.remember(
+        args["content"], source="surface_manual", scope="global",
+        importance=args["importance"], veracity=args["veracity"], metadata=plan.metadata,
+        dedupe=False, _pin_on_insert=True, _prepared_embeddings=vectors,
+    )
+    if mid is None:
+        return {"status": "filtered", "bank": "default"}
+    # Never publish an unsanitized snapshot or a dangling ID.
+    saved = mem.get(mid)
+    if not saved or saved["content"] != args["content"]:
+        raise ValueError("shared memory content was not stored verbatim")
+
+    now = _now()
+    if slot:
+        retired = conn.execute("""
+            UPDATE shared_revisions
+            SET superseded_at=?, superseded_by_version=?, superseded_by_memory_id=?,
+                current_memory_id=NULL
+            WHERE key=? AND version=? AND superseded_at IS NULL
+        """, (now, next_version, mid, key, version))
+        if retired.rowcount != 1:
+            raise sqlite3.IntegrityError("failed to close previous shared revision")
+        response.update(previous_version=version, previous_memory_id=previous)
+    added = conn.execute("""
+        INSERT INTO shared_revisions (
+            key, version, memory_id, kind, content, body, importance, veracity,
+            metadata_json, written_by, created_at, current_memory_id,
+            owned_memory_id, slot_author, updated_by, slot_created_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?)
+    """, (key, next_version, mid, args["kind"], args["content"], args["body"],
+          args["importance"], args["veracity"], plan.encoded,
+          editor or author, now, mid, author, editor, slot["slot_created_at"] if slot else now))
+    if added.rowcount != 1:
+        raise sqlite3.IntegrityError("failed to insert shared revision")
+
+    if (slot and slot["owned_memory_id"] and previous != mid
+            and (_metadata(live) or {}).get("shared_key") == key
+            and not is_current_memory(conn, previous)):
+        if not mem.forget(previous):
+            raise sqlite3.IntegrityError("failed to retire previous shared memory")
+    return dict(response, revision_status="updated" if slot else "created",
+                memory_id=mid, version=next_version)

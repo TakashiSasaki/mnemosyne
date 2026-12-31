@@ -129,8 +129,8 @@ def _hygiene_delete_cascade(
 ) -> None:
     """Delete a hygiene row plus its orphan-prone side rows (see #960).
 
-    Removes the base row, its annotations/memory_embeddings/gists rows
-    (keyed by memory_id), and its sqlite-vec entry (keyed by rowid).
+    Removes the base row and its sqlite-vec entry (keyed by rowid). Shared
+    children and key bindings remain until the last BEAM parent is gone.
 
     The required deletes run inside a per-candidate savepoint: a failure
     rolls them back and re-raises (the caller records the error), so a
@@ -145,18 +145,18 @@ def _hygiene_delete_cascade(
     cursor.execute("SAVEPOINT hygiene_delete")
     try:
         cursor.execute(f"DELETE FROM {table_name} WHERE id = ?", (memory_id,))
-        cursor.execute("DELETE FROM annotations WHERE memory_id = ?", (memory_id,))
-        cursor.execute("DELETE FROM memory_embeddings WHERE memory_id = ?", (memory_id,))
-        gists_table = cursor.execute(
-            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'gists'"
-        ).fetchone()
-        if gists_table is not None:
-            cursor.execute("DELETE FROM gists WHERE memory_id = ?", (memory_id,))
         from mnemosyne.core.beam import BeamMemory
+        from mnemosyne.host_shared import retire_deleted
 
         if not BeamMemory._memory_has_surviving_parent(cursor, memory_id):
+            cursor.execute("DELETE FROM annotations WHERE memory_id = ?", (memory_id,))
+            cursor.execute("DELETE FROM memory_embeddings WHERE memory_id = ?", (memory_id,))
+            if _table_exists(conn, "gists"):
+                cursor.execute("DELETE FROM gists WHERE memory_id = ?", (memory_id,))
             BeamMemory._delete_derived_memory_rows(cursor, memory_id)
             BeamMemory._delete_orphaned_legacy_mirror(cursor, memory_id)
+            if table_name in _HYGIENE_VEC_MIRRORS:
+                retire_deleted(conn, memory_id)
     except Exception:
         cursor.execute("ROLLBACK TO SAVEPOINT hygiene_delete")
         cursor.execute("RELEASE hygiene_delete")
@@ -806,7 +806,8 @@ def clean_noise(
     try:
         _ensure_hygiene_log_table(conn)
         cursor = conn.cursor()
-        cursor.execute("BEGIN")
+        # Reserve the writer before reviewing a candidate and its key binding.
+        cursor.execute("BEGIN IMMEDIATE")
         now = datetime.now().isoformat()
 
         for c in candidates:

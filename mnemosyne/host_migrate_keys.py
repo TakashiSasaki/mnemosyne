@@ -47,6 +47,15 @@ def _projection_state(conn):
     return state
 
 
+def _check_projection(conn, expected, message):
+    actual = _projection_state(conn)
+    if actual != expected:
+        # The table names are fixed locally. Keep keys, text and digests out
+        # of diagnostics even when the source manifest itself is malformed.
+        changed = [table for table in actual if not isinstance(expected, dict) or actual[table] != expected.get(table)]
+        raise ValueError(f"{message} ({', '.join(changed) or 'unexpected v1 table'})")
+
+
 def verify(data, manifest):
     """Compare v1 digests and target resolution with a migrated or restored copy."""
     paths = snapshots._database_paths(data)
@@ -59,16 +68,17 @@ def verify(data, manifest):
                  if p not in (snapshots.KEYS.as_posix(), "shared_key_links")}:
         raise ValueError("memory database counts changed")
     with snapshots._open(data / snapshots.MEMORY, "ro") as conn:
-        if _projection_state(conn) != expected[snapshots.KEYS.as_posix()]:
-            raise ValueError("original slot or history fields differ")
+        _check_projection(conn, expected[snapshots.KEYS.as_posix()], "original slot or history fields differ")
+        # Mirror BeamMemory.get for the default MCP session. A visible working
+        # row shadows the episodic copy even when its text has diverged.
         mismatches = conn.execute("""
             SELECT count(*) FROM shared_revisions r
-            WHERE r.superseded_at IS NULL AND NOT (
-                EXISTS (SELECT 1 FROM working_memory w
-                        WHERE w.id=r.current_memory_id AND w.content=r.content)
-                OR EXISTS (SELECT 1 FROM episodic_memory e
-                           WHERE e.id=r.current_memory_id AND e.content=r.content)
-            )
+            LEFT JOIN working_memory w ON w.id=r.current_memory_id
+                AND (w.session_id='mcp_default' OR w.scope='global')
+            LEFT JOIN episodic_memory e ON w.id IS NULL AND e.id=r.current_memory_id
+                AND (e.session_id='mcp_default' OR e.scope='global')
+            WHERE r.superseded_at IS NULL
+              AND (CASE WHEN w.id IS NOT NULL THEN w.content ELSE e.content END) IS NOT r.content
         """).fetchone()[0]
     diagnostics = snapshots._shared_key_diagnostics(data)
     if "shared_key_diagnostics" in manifest:
@@ -103,8 +113,7 @@ def _convert(db, keys, expected):
                 FROM old.shared_key_history h LEFT JOIN old.shared_key_slots s
                     ON s.key=h.key AND s.version=h.version AND h.superseded_at IS NULL
             """)
-            if _projection_state(conn) != expected:
-                raise ValueError("legacy tables cannot be reproduced losslessly")
+            _check_projection(conn, expected, "legacy tables cannot be reproduced losslessly")
 
 
 def migrate(source, destination):

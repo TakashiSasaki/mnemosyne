@@ -7630,7 +7630,8 @@ class BeamMemory:
                  _write_kind: object = "public",
                  _write_policy=None,
                  _write_policy_content: Optional[str] = None,
-                 _pin_on_insert: bool = False) -> Optional[str]:
+                 _pin_on_insert: bool = False,
+                 _prepared_embeddings=None) -> Optional[str]:
         """Store into working_memory. Deduplicates exact content matches.
 
         When called from the legacy-compatible Mnemosyne.remember() path,
@@ -7877,7 +7878,12 @@ class BeamMemory:
             # Computed before the enrichment transaction so the model call
             # does not hold the write lock.
             vec = None
-            if _embeddings.available():
+            if _prepared_embeddings is not None:
+                # Keyed writes finish generation (including any retry) before
+                # acquiring the writer lock. An empty batch requests backfill.
+                if len(_prepared_embeddings) == 1:
+                    vec = _prepared_embeddings
+            elif _embeddings.available():
                 try:
                     vec = _embeddings.embed([content])
                 except Exception as exc:
@@ -8517,23 +8523,6 @@ class BeamMemory:
         # offset-bearing timestamps to UTC before comparison, so mixed-
         # offset rows are trimmed on their true schedule and the
         # keep-newest-N survivor set is the true newest by instant.
-        # Pinned rows are exempt from trim (matching sleep()'s exemption):
-        # they are neither TTL-deleted nor displaced from the survivor set.
-        trim_where = f"""
-            WHERE session_id = ?
-              AND consolidated_at IS NULL
-              AND (pinned IS NULL OR pinned = 0)
-              AND (
-                {_SQL_CHRONO_TS} < ? OR
-                id NOT IN (
-                    SELECT id FROM working_memory
-                    WHERE session_id = ? AND consolidated_at IS NULL
-                      AND (pinned IS NULL OR pinned = 0)
-                    ORDER BY {_SQL_CHRONO_TS} DESC
-                    LIMIT ?
-                )
-              )
-        """
         params = (self.session_id, cutoff, self.session_id, WORKING_MEMORY_MAX_ITEMS)
         # #1164: the wm_ad trigger clears fts_working. Use the same trim set
         # for vec_working and for child cleanup within this transaction.
@@ -8553,9 +8542,28 @@ class BeamMemory:
                 savepoint = "mnemosyne_trim_working"
             self.conn.execute(f"SAVEPOINT {savepoint}")
         try:
-            trimmed = self.conn.execute(
-                f"SELECT rowid, id FROM working_memory {trim_where}", params
-            ).fetchall()
+            from mnemosyne.host_shared import shared_keys_installed
+
+            # A migrated key can refer to an unpinned row. Exclude it from
+            # both TTL eviction and the newest-N budget without changing pins.
+            eligible = """session_id = ? AND consolidated_at IS NULL
+                          AND (pinned IS NULL OR pinned = 0)"""
+            if shared_keys_installed(self.conn):
+                eligible += """
+                    AND NOT EXISTS (
+                        SELECT 1 FROM shared_revisions
+                        WHERE current_memory_id = working_memory.id AND superseded_at IS NULL
+                    )
+                """
+            trimmed = self.conn.execute(f"""
+                SELECT rowid, id FROM working_memory
+                WHERE {eligible} AND (
+                    {_SQL_CHRONO_TS} < ? OR id NOT IN (
+                        SELECT id FROM working_memory WHERE {eligible}
+                        ORDER BY {_SQL_CHRONO_TS} DESC LIMIT ?
+                    )
+                )
+            """, params).fetchall()
             vec_on = _wm_vec_available(self.conn)
             if trimmed and not vec_on and _vec_table_exists(self.conn, "vec_working"):
                 # A persisted vec_working this connection cannot read (e.g.
