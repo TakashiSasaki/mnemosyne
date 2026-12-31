@@ -175,6 +175,26 @@ To activate a verified restore, first stop the snapshot and backfill timers and 
 4. Switch the data directory, executable paths and maintenance interpreters while clients are paused. Start the backend, verify MCP, then start a fresh bridge. Its previous session cannot reconnect across this catalog change. Use the checks below, verify a snapshot restore and resume clients and scheduled jobs.
 5. An older core cannot safely write the migrated databases. A downgrade requires the matching pre-migration data and configuration. Preserve and reconcile any subsequent writes before restoring an earlier snapshot.
 
+## Check both catalogs
+
+From the bridge checkout, run the following against a trusted absolute release
+directory built by `scripts/build-host-release.sh`.
+
+```bash
+scripts/check-catalog-fingerprints.sh "$release"
+```
+
+On Linux this uses Bash 4.3+, iproute2, util-linux, GNU coreutils, awk, curl
+and jq. It starts a private Core and bridge on dynamically assigned loopback
+ports for each mode. It uses temporary stores, no host credentials and
+disabled model providers. The script compares the observed catalogs with
+`internal/bridge/catalog.go` in this checkout. Exit 0 means both modes match,
+1 indicates drift and 2 indicates a measurement error. A mismatch requires
+reviewing the schema, arguments, permissions and retry behavior before
+changing either constant. Commit reviewed pins and verify a fresh build.
+See the [Core integration guide](https://github.com/TakashiSasaki/mnemosyne/blob/fix/v4.0.0-kg-extraction-transactions/docs/host-upstream.md)
+for the merge and database checks.
+
 ## Switch a release with a compatible database
 
 The new [recall filters](behaviors.md) change the backend catalog even though Core still reports 4.2.5. Restart the bridge with the backend in the same maintenance window. Compare `catalog_fingerprint` in `/healthz` with the [pinned value](../internal/bridge/catalog.go) for the active mode before resuming clients. Use `expectedCoreKeysFingerprint` when `core_shared_keys` is true and `expectedCatalogFingerprint` otherwise.
