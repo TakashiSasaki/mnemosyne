@@ -9177,19 +9177,11 @@ class BeamMemory:
                 savepoint = "mnemosyne_trim_working"
             self.conn.execute(f"SAVEPOINT {savepoint}")
         try:
-            from mnemosyne.host_shared import shared_keys_installed
+            from mnemosyne.host_shared import unkeyed_working_memory_sql
 
-            # A migrated key can refer to an unpinned row. Exclude it from
-            # both TTL eviction and the newest-N budget without changing pins.
-            eligible = """session_id = ? AND consolidated_at IS NULL
-                          AND (pinned IS NULL OR pinned = 0)"""
-            if shared_keys_installed(self.conn):
-                eligible += """
-                    AND NOT EXISTS (
-                        SELECT 1 FROM shared_revisions
-                        WHERE current_memory_id = working_memory.id AND superseded_at IS NULL
-                    )
-                """
+            eligible = f"""session_id = ? AND consolidated_at IS NULL
+                           AND (pinned IS NULL OR pinned = 0)
+                           AND {unkeyed_working_memory_sql(self.conn)}"""
             trimmed = self.conn.execute(f"""
                 SELECT rowid, id FROM working_memory
                 WHERE {eligible} AND (

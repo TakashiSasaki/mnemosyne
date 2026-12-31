@@ -65,7 +65,7 @@ assert persona.DEFAULT_PERSONA_FILE == root / "memory" / "persona.md"
 assert plugins.DEFAULT_PLUGIN_DIR == root / "plugins"
 assert fleet_census.default_fleet_root() == root
 assert fleet_census.shared_db_path(root) == mcp_tools._shared_db_path()
-assert federation_handshake.root_db_path(root) == db
+assert fleet_census.root_db_path(root) == federation_handshake.root_db_path(root) == db
 (root.parent / "profiles").mkdir()
 assert federation_handshake.resolve_fleet_root(db) is None
 assert content_sanitizer._blob_root() == root / "blobs"

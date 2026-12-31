@@ -179,12 +179,13 @@ def shared_db_path(root: Path) -> Path:
 def root_db_path(fleet_root: Path) -> Path:
     """Return the ROOT bank path for a fleet root.
 
-    Mirrors :func:`fleet_census.shared_db_path` precedence so the root is
-    resolved the same way the census resolves the surface:
-    ``MNEMOSYNE_HOME`` wins, else ``<fleet_root>/mnemosyne``; then
-    ``data/mnemosyne.db``. R7 §(b) names this bank the second-ranked
-    canonical holder.
+    Standalone deployments use the configured data directory. Other
+    deployments use ``MNEMOSYNE_HOME`` or ``<fleet_root>/mnemosyne``,
+    followed by ``data/mnemosyne.db``. R7 §(b) names this bank the
+    second-ranked canonical holder.
     """
+    if standalone_home():
+        return default_data_dir() / "mnemosyne.db"
     mnemosyne_home = os.environ.get("MNEMOSYNE_HOME") or str(Path(fleet_root) / "mnemosyne")
     return Path(mnemosyne_home) / "data" / "mnemosyne.db"
 

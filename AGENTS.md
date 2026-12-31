@@ -38,6 +38,8 @@ The displayed package version should be `4.2.5+local.<short revision>`. The Go b
 
 ## Test before switching a backend
 
+Follow the [upstream integration guide](docs/host-upstream.md) for a merge preview, staged regression suite and full-store comparison.
+
 Exercise the KG write and trim regressions from the fork checkout with isolated stores. This subset uses deterministic test inputs.
 
 ```bash

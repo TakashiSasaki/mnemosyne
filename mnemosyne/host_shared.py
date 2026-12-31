@@ -102,6 +102,20 @@ def shared_keys_installed(conn: sqlite3.Connection) -> bool:
     ).fetchone() is not None
 
 
+def unkeyed_working_memory_sql(conn: sqlite3.Connection) -> str:
+    """Predicate for both trim candidates and the newest-N budget, under the write lock.
+
+    A migrated key can target an unpinned row with a different historical ID.
+    The live pointer is authoritative even when metadata still names an old key.
+    """
+    if not shared_keys_installed(conn):
+        return "1"
+    return """NOT EXISTS (
+        SELECT 1 FROM shared_revisions
+        WHERE current_memory_id = working_memory.id AND superseded_at IS NULL
+    )"""
+
+
 def is_current_memory(conn: sqlite3.Connection, memory_id: str) -> bool:
     """Ordinary writes also run on banks without the optional shared schema."""
     return shared_keys_installed(conn) and conn.execute(

@@ -96,7 +96,7 @@ from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 from mnemosyne.core import fleet_census
-from mnemosyne.paths import default_data_dir, standalone_home
+from mnemosyne.core.fleet_census import root_db_path
 
 logger = logging.getLogger(__name__)
 
@@ -257,13 +257,6 @@ def total_budget_seconds() -> Optional[float]:
     ) / 1000.0
 
 
-def root_db_path(fleet_root: Path) -> Path:
-    """Use the standalone store when selected, otherwise follow the fleet census."""
-    if standalone_home():
-        return default_data_dir() / "mnemosyne.db"
-    return fleet_census.root_db_path(fleet_root)
-
-
 def fleet_root_for_bank(bank: Path) -> Optional[Path]:
     """Derive the fleet root that CONTAINS ``bank``, or ``None``.
 
@@ -331,6 +324,8 @@ def resolve_fleet_root(home_bank: Path,
     override = os.environ.get(fleet_census.FLEET_ROOT_ENV)
     if override:
         return Path(override).expanduser()
+    from mnemosyne.paths import standalone_home
+
     # A sibling profiles directory does not opt an independent service into a fleet.
     if standalone_home():
         return None
