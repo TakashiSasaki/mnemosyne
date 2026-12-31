@@ -443,3 +443,108 @@ def test_snapshot_cli_roundtrip_with_unresolved_target(tmp_path, monkeypatch):
     assert host_snapshot.main() == 0
     manifest = json.loads((restored / "manifest.json").read_text(encoding="utf-8"))
     assert manifest["shared_key_diagnostics"]["target_neither"] == 1
+
+
+def _embedded_snapshot_store(root):
+    default_db, shared_db, _, keys_db = _init_snapshot_store(root)
+    keys_db.unlink()
+    with closing(sqlite3.connect(default_db)) as db, db:
+        db.executescript("""
+            CREATE TABLE shared_revisions(
+                key TEXT, version INTEGER, memory_id TEXT, kind TEXT, content TEXT, body TEXT,
+                importance REAL, veracity TEXT, metadata_json TEXT, written_by TEXT,
+                created_at TEXT, superseded_at TEXT, superseded_by_version INTEGER,
+                superseded_by_memory_id TEXT, current_memory_id TEXT, owned_memory_id INTEGER DEFAULT 1,
+                slot_author TEXT, updated_by TEXT, slot_created_at TEXT, PRIMARY KEY (key,version)
+            );
+            CREATE UNIQUE INDEX live_key ON shared_revisions(key) WHERE superseded_at IS NULL;
+            INSERT INTO shared_revisions
+                (key,version,memory_id,current_memory_id,content,superseded_at) VALUES
+                ('test-key',1,'old',NULL,'secret-old','2026-01-01'),
+                ('test-key',2,'old-shared','new','secret-current',NULL),
+                ('forgotten-key',1,'gone',NULL,'secret-forgotten','2026-01-02'),
+                ('reserved-key',1,'missing','missing','secret-missing',NULL);
+            INSERT INTO working_memory VALUES ('new','secret-current');
+        """)
+    with closing(sqlite3.connect(shared_db)) as db, db:
+        db.execute("INSERT INTO episodic_memory VALUES ('old-shared','secret-current')")
+    return default_db, keys_db
+
+
+def test_snapshot_embedded_revisions_roundtrip_and_verification(tmp_path, caplog):
+    root = tmp_path / "data"
+    default_db, keys_db = _embedded_snapshot_store(root)
+    snapshot = tmp_path / "snapshot"
+    with caplog.at_level(logging.INFO, logger=host_snapshot.logger.name):
+        host_snapshot.snapshot(root, snapshot, tmp_path / "lock", timeout=2)
+    manifest_path = snapshot / "manifest.json"
+    raw = manifest_path.read_text(encoding="utf-8")
+    assert "secret-" not in raw + caplog.text and "test-key" not in raw + caplog.text
+    manifest = json.loads(raw)
+    assert manifest["format"] == 2
+    assert set(manifest["files"]) == {"mnemosyne.db", "shared/mnemosyne.db", "banks/work/mnemosyne.db"}
+    assert manifest["state"]["mnemosyne.db"]["shared_revisions"]["count"] == 4
+    assert "shared_key_links" not in manifest["state"]
+    assert manifest["shared_key_diagnostics"] == {
+        "current_slots": 2, "target_default_only": 1, "target_shared_only": 0,
+        "target_both": 0, "target_neither": 1, "active_history_missing": 0,
+        "active_history_changed_id": 1, "duplicate_active_history_keys": 0,
+    }
+    restored = tmp_path / "restored"
+    host_snapshot.restore(snapshot, restored)
+    assert not keys_db.exists() and not (restored / host_snapshot.KEYS).exists()
+    query = "SELECT * FROM shared_revisions ORDER BY key, version"
+    with closing(sqlite3.connect(default_db)) as orig, closing(sqlite3.connect(restored / host_snapshot.MEMORY)) as db:
+        assert db.execute(query).fetchall() == orig.execute(query).fetchall()
+        with pytest.raises(sqlite3.IntegrityError):
+            db.execute("INSERT INTO shared_revisions (key,version) VALUES ('test-key',3)")
+
+    for field in ("format", "digest", "diagnostics", "missing-diagnostics"):
+        bad = json.loads(raw)
+        if field == "format":
+            bad["format"] = None
+        elif field == "digest":
+            bad["state"]["mnemosyne.db"]["shared_revisions"]["rows_sha256"] = "0" * 64
+        elif field == "diagnostics":
+            bad["shared_key_diagnostics"]["current_slots"] = 0
+        else:
+            del bad["shared_key_diagnostics"]
+        manifest_path.write_text(json.dumps(bad), encoding="utf-8")
+        with pytest.raises(ValueError):
+            host_snapshot.restore(snapshot, tmp_path / field)
+        assert not (tmp_path / field).exists()
+
+    # Re-hashing a modified database file alone cannot cover a history edit.
+    with closing(sqlite3.connect(snapshot / host_snapshot.MEMORY)) as db, db:
+        db.execute("UPDATE shared_revisions SET content='modified' WHERE key='forgotten-key'")
+    manifest["files"]["mnemosyne.db"] = host_snapshot._file_hash(snapshot / host_snapshot.MEMORY)
+    manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+    with pytest.raises(ValueError, match="history differ"):
+        host_snapshot.restore(snapshot, tmp_path / "corrupt")
+    assert not (tmp_path / "corrupt").exists()
+
+
+@pytest.mark.parametrize("error", ["missing", "both", "wal", "incomplete", "duplicate", "stale", "target", "owner"])
+def test_snapshot_rejects_ambiguous_or_broken_revision_layouts(tmp_path, error):
+    root = tmp_path / "data"
+    default_db, keys_db = _embedded_snapshot_store(root)
+    if error == "both":
+        keys_db.touch()
+    elif error == "wal":
+        keys_db.with_name(keys_db.name + "-wal").touch()
+    else:
+        sql = {
+            "missing": "DROP TABLE shared_revisions",
+            "incomplete": "DROP TABLE shared_revisions; CREATE TABLE shared_revisions(key TEXT)",
+            "duplicate": """DROP INDEX live_key; UPDATE shared_revisions SET superseded_at=NULL,
+                            current_memory_id='old' WHERE key='test-key' AND version=1""",
+            "stale": """INSERT INTO shared_revisions(key,version,superseded_at)
+                        VALUES('test-key',3,'2026-01-03')""",
+            "target": "UPDATE shared_revisions SET current_memory_id=NULL WHERE key='test-key'",
+            "owner": "UPDATE shared_revisions SET owned_memory_id=NULL WHERE key='test-key'",
+        }[error]
+        with closing(sqlite3.connect(default_db)) as db, db:
+            db.executescript(sql)
+    with pytest.raises(ValueError):
+        host_snapshot.snapshot(root, tmp_path / "reject", tmp_path / "lock", timeout=2)
+    assert not (tmp_path / "reject").exists()

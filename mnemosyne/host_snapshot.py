@@ -4,7 +4,8 @@ Manifest format ``1`` keeps ``state.shared_key_links.current_without_memory``
 unchanged as a legacy shared-DB-only (``shared/mnemosyne.db``) check for backward
 compatibility with historic snapshots. New format ``1`` snapshots additionally
 record an optional top-level ``shared_key_diagnostics`` object computed read-only
-from verified staged copies after writer locks are released.
+from verified staged copies after writer locks are released. Format 2 requires
+these diagnostics and keeps all revisions in the default memory database.
 """
 
 import argparse
@@ -58,8 +59,24 @@ def _open(path, mode, timeout=5):
     return contextlib.closing(sqlite3.connect(path.as_uri() + "?mode=" + mode, uri=True, timeout=timeout))
 
 
-def _database_paths(root):
-    return sorted({MEMORY, SHARED, KEYS, *(p.relative_to(root) for p in root.glob("banks/*/mnemosyne.db"))})
+def _database_paths(root, *, version=None):
+    """Select the layout positively, never by assuming missing keys mean no keys."""
+    if version is None:
+        with _open(root / MEMORY, "ro") as conn:
+            embedded = conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='shared_revisions'"
+            ).fetchone()
+        version = 2 if embedded else 1
+    if type(version) is not int or version not in (1, 2):
+        raise ValueError("unknown snapshot format")
+    paths = {MEMORY, SHARED, *(p.relative_to(root) for p in root.glob("banks/*/mnemosyne.db"))}
+    if version == 1:
+        if not (root / KEYS).is_file():
+            raise ValueError("missing legacy shared-key database")
+        paths.add(KEYS)
+    elif any(os.path.lexists(str(root / KEYS) + ext) for ext in ("", "-wal", "-shm", "-journal")):
+        raise ValueError("unexpected legacy shared-key database or sidecar alongside embedded revisions")
+    return sorted(paths)
 
 
 def _rows_digest(rows):
@@ -67,6 +84,43 @@ def _rows_digest(rows):
     for row in rows:
         digest.update(json.dumps(row, ensure_ascii=False, separators=(",", ":")).encode() + b"\n")
     return digest.hexdigest()
+
+
+def _revision_state(conn):
+    # Reject an incomplete migration or an ambiguous active revision. A missing
+    # memory target remains a reserved key and is reported in diagnostics.
+    columns = {r[1]: r[5] for r in conn.execute("PRAGMA table_info(shared_revisions)")}
+    required = {
+        "key", "version", "memory_id", "kind", "content", "body", "importance", "veracity",
+        "metadata_json", "written_by", "created_at", "superseded_at", "superseded_by_version",
+        "superseded_by_memory_id", "current_memory_id", "owned_memory_id", "slot_author",
+        "updated_by", "slot_created_at",
+    }
+    if not required <= columns.keys():
+        raise ValueError("missing shared revision columns")
+    primary = {name: pos for name, pos in columns.items() if pos}
+    unique_current = conn.execute("""
+        SELECT 1 FROM pragma_index_list('shared_revisions') AS idx
+        WHERE idx."unique"=1 AND idx.partial=1
+          AND (SELECT count(*) FROM pragma_index_info(idx.name))=1
+          AND (SELECT name FROM pragma_index_info(idx.name))='key'
+    """).fetchone()
+    if primary != {"key": 1, "version": 2} or not unique_current:
+        raise ValueError("missing shared revision key constraints")
+    if conn.execute("""
+        SELECT 1 FROM shared_revisions GROUP BY key
+        HAVING key IS NULL OR key='' OR min(version)<1 OR sum(typeof(version)<>'integer')>0
+            OR sum(superseded_at IS NULL)>1
+            OR max(CASE WHEN superseded_at IS NULL THEN version END)<>max(version)
+            OR sum(superseded_at IS NULL AND
+                   (coalesce(current_memory_id, '')='' OR coalesce(owned_memory_id,-1) NOT IN (0,1)))>0
+        LIMIT 1
+    """).fetchone():
+        raise ValueError("invalid shared revision sequence")
+    return {
+        "count": conn.execute("SELECT count(*) FROM shared_revisions").fetchone()[0],
+        "rows_sha256": _rows_digest(conn.execute("SELECT * FROM shared_revisions ORDER BY key, version")),
+    }
 
 
 def _state(root, paths, *, integrity=False):
@@ -91,6 +145,13 @@ def _state(root, paths, *, integrity=False):
                     table: conn.execute(f"SELECT count(*) FROM {table}").fetchone()[0]
                     for table in MEMORY_TABLES if table in tables
                 }
+                if rel == MEMORY:
+                    if ("shared_revisions" in tables) != (KEYS not in paths):
+                        raise ValueError("shared revision layout differs from snapshot paths")
+                    if KEYS not in paths:
+                        state[rel.as_posix()]["shared_revisions"] = _revision_state(conn)
+    if KEYS not in paths:
+        return state
     with _open(root / KEYS, "ro") as conn:
         conn.execute("ATTACH DATABASE ? AS memo", ((root / SHARED).as_uri() + "?mode=ro",))
         # Legacy shared-only link check retained unchanged in state for v1 compatibility.
@@ -118,10 +179,21 @@ def _shared_key_diagnostics(stage):
     shared (``shared/mnemosyne.db``) working + episodic tiers without double
     counting, ignoring named banks. Never exposes row contents or mutates data.
     """
-    with _open(stage / KEYS, "ro") as conn:
-        conn.execute("ATTACH DATABASE ? AS default_db", ((stage / MEMORY).as_uri() + "?mode=ro",))
+    legacy = (stage / KEYS).is_file()
+    with _open(stage / (KEYS if legacy else MEMORY), "ro") as conn:
+        if legacy:
+            conn.execute("ATTACH DATABASE ? AS default_db", ((stage / MEMORY).as_uri() + "?mode=ro",))
+        else:
+            # Expose the two legacy projections for the same aggregate checks.
+            # Migration may have retargeted a key without changing its historical ID.
+            conn.execute("""CREATE TEMP VIEW shared_key_slots AS
+                SELECT key, version, current_memory_id FROM main.shared_revisions
+                WHERE superseded_at IS NULL""")
+            conn.execute("""CREATE TEMP VIEW shared_key_history AS
+                SELECT key, version, memory_id, superseded_at FROM main.shared_revisions""")
+        default_db = "default_db" if legacy else "main"
         conn.execute("ATTACH DATABASE ? AS shared_db", ((stage / SHARED).as_uri() + "?mode=ro",))
-        slot_counts = conn.execute("""
+        slot_counts = conn.execute(f"""
             SELECT
                 count(*),
                 coalesce(sum(CASE WHEN in_default = 1 AND in_shared = 0 THEN 1 ELSE 0 END), 0),
@@ -133,8 +205,8 @@ def _shared_key_diagnostics(stage):
             FROM (
                 SELECT
                     (
-                        EXISTS (SELECT 1 FROM default_db.working_memory w WHERE w.id = s.current_memory_id)
-                        OR EXISTS (SELECT 1 FROM default_db.episodic_memory e WHERE e.id = s.current_memory_id)
+                        EXISTS (SELECT 1 FROM {default_db}.working_memory w WHERE w.id = s.current_memory_id)
+                        OR EXISTS (SELECT 1 FROM {default_db}.episodic_memory e WHERE e.id = s.current_memory_id)
                     ) AS in_default,
                     (
                         EXISTS (SELECT 1 FROM shared_db.working_memory w WHERE w.id = s.current_memory_id)
@@ -250,7 +322,7 @@ def snapshot(root, destination, lock_path, timeout):
             raise ValueError("snapshot contents differ from the frozen source")
         diagnostics = _shared_key_diagnostics(stage)
         manifest = {
-            "format": 1,
+            "format": 1 if KEYS in paths else 2,
             "created_at": datetime.datetime.now(datetime.timezone.utc).isoformat(),
             "files": {p.as_posix(): _file_hash(stage / p) for p in paths},
             "state": captured,
@@ -274,7 +346,8 @@ def snapshot(root, destination, lock_path, timeout):
 def restore(snapshot_dir, destination):
     manifest = json.loads((snapshot_dir / "manifest.json").read_text(encoding="utf-8"))
     paths = {Path(p) for p in manifest["files"]}
-    if manifest["format"] != 1 or set(_database_paths(snapshot_dir)) != paths:
+    version = manifest["format"]
+    if type(version) is not int or set(_database_paths(snapshot_dir, version=version)) != paths:
         raise ValueError("snapshot manifest does not describe the expected database paths")
     with _publish(destination) as stage:
         for rel in sorted(paths):
@@ -285,6 +358,8 @@ def restore(snapshot_dir, destination):
                 raise ValueError(f"{rel}: backup checksum mismatch")
         if _state(stage, sorted(paths), integrity=True) != manifest["state"]:
             raise ValueError("restored memory counts or shared-key history differ from the manifest")
+        if manifest["format"] == 2 and "shared_key_diagnostics" not in manifest:
+            raise ValueError("missing shared_key_diagnostics")
         if "shared_key_diagnostics" in manifest:
             _validate_shared_key_diagnostics(
                 manifest["shared_key_diagnostics"],

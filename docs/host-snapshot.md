@@ -1,6 +1,19 @@
 # Host Snapshot Manifest Semantics (`mnemosyne.host_snapshot`)
 
-`mnemosyne.host_snapshot` produces and verifies format `1` coordinated SQLite backups across the default store (`mnemosyne.db`), shared store (`shared/mnemosyne.db`), shared-key index (`shared/bridge_shared_keys.db`), and any named banks (`banks/*/mnemosyne.db`).
+`mnemosyne.host_snapshot` produces and verifies coordinated SQLite backups of the default store (`mnemosyne.db`), shared store (`shared/mnemosyne.db`) and any named banks (`banks/*/mnemosyne.db`). The key storage layout determines the manifest version.
+
+| Format | Key storage | Verification |
+| --- | --- | --- |
+| `1` | Separate `shared/bridge_shared_keys.db` | Counts and ordered row digests for slots and history. The diagnostics object is optional on older snapshots. |
+| `2` | `shared_revisions` in the default store | Count and SHA-256 of all revision rows in `state["mnemosyne.db"]["shared_revisions"]`, plus mandatory `shared_key_diagnostics`. |
+
+## Embedded revisions in format 2
+
+Snapshot creation detects the table in the default store. If the table is absent, the legacy key file must exist. If the table is present, the legacy key file and its WAL, SHM and journal must be absent. The tool stops on an ambiguous or incomplete layout. It never creates a missing key database. Keep the complete pre-migration data directory separate during cutover.
+
+The revision digest covers every column of live, superseded and explicitly forgotten revisions, ordered by `(key, version)`. Verification checks the revision columns, primary key, partial unique key index and version ordering. Each key can have at most one current revision. A current revision must have the highest version, a nonempty `current_memory_id` and an ownership flag. A key with no remaining current revision still contributes its history to the digest. A missing memory target remains reserved and contributes to the diagnostics.
+
+Restore verifies the file set for the declared format, file checksums, SQLite integrity, counts, ordered digests and diagnostic values in a new directory. A format 1 restore preserves the separate key database. Use the offline migration to convert a verified format 1 backup before activating it with the embedded writer. A format 2 restore needs no key sidecar.
 
 ## Legacy `state.shared_key_links`
 
@@ -9,9 +22,9 @@ Format `1` manifests preserve `state.shared_key_links` unchanged for backward co
 - `current_without_history`: count of `shared_key_slots` rows lacking an active (`superseded_at IS NULL`) `shared_key_history` row with the same `(key, version, memory_id)`.
 - `current_without_memory`: legacy shared-DB-only check counting `shared_key_slots` whose `current_memory_id` is absent from `shared/mnemosyne.db` (`working_memory` and `episodic_memory`). Because unified writes can target the default store (`mnemosyne.db`), this legacy field can be nonzero even when targets resolve in the default store.
 
-## Optional `shared_key_diagnostics` (New Format `1` Snapshots)
+## `shared_key_diagnostics`
 
-New format `1` snapshots add an optional top-level `shared_key_diagnostics` object computed after releasing writer locks, using read-only SQLite aggregate joins against the verified isolated staged databases (`mnemosyne.db`, `shared/mnemosyne.db`, and `shared/bridge_shared_keys.db`). Named banks (`banks/*/mnemosyne.db`) are backed up and integrity-checked, and are excluded from shared-key target resolution. No row contents are exposed, no relative time queries are used, and pre-existing logical inconsistencies are never repaired or failed during snapshot creation.
+Diagnostics are computed after releasing writer locks, using aggregate joins against verified staged databases opened read-only. Format 2 projects the current slots from `shared_revisions WHERE superseded_at IS NULL` and history from all revisions. Target resolution uses `current_memory_id`. Historical `memory_id` can legitimately differ after the move to the default store. In that case `active_history_changed_id` records the difference. Named banks are backed up and integrity-checked and are excluded from target resolution. The diagnostics omit all row contents and never modify records.
 
 | Field | Semantics |
 |---|---|
