@@ -457,7 +457,7 @@ def _handle_recall(arguments: Dict[str, Any]) -> Dict[str, Any]:
     # Optional filters Mnemosyne.recall() already accepts; a blank string is
     # "omitted" (same convention as query_time above), never a filter on "".
     filter_kwargs = {}
-    for filter_key in ("from_date", "to_date", "source"):
+    for filter_key in ("from_date", "to_date", "source", "veracity", "memory_type"):
         value = arguments.get(filter_key)
         if isinstance(value, str) and value.strip():
             filter_kwargs[filter_key] = value if filter_key == "source" else value.strip()
@@ -756,6 +756,8 @@ def _handle_validate(arguments: Dict[str, Any]) -> Dict[str, Any]:
                 if store == "private" and bank == "default":
                     from mnemosyne.host_shared import retire_deleted
                     retire_deleted(conn, memory_id)
+                if not target_beam._memory_has_surviving_parent(conn, memory_id):
+                    target_beam._delete_memory_validation_history(conn, memory_id)
             elif action == "update":
                 target_beam._apply_validated_update(memory_id, prev_content, new_content, validator)
             elif action == "invalidate":

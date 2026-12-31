@@ -61,12 +61,18 @@ def test_hygiene_keeps_key_and_children_until_last_parent(mem, first, last):
             SELECT id, content, session_id FROM working_memory WHERE id=?
         """, (mid,))
         mem.conn.execute("INSERT INTO memory_embeddings(memory_id, embedding_json) VALUES (?, '[]')", (mid,))
+        mem.conn.execute("""
+            INSERT INTO memory_validations(memory_id, validator, action, new_content)
+            VALUES (?, 'reviewer', 'update', 'prior content')
+        """, (mid,))
     assert _clean(mem, mid, first).deleted == 1
     assert _get(mem, "dual")["memory_id"] == mid
     assert mem.conn.execute("SELECT 1 FROM memory_embeddings WHERE memory_id=?", (mid,)).fetchone()
+    assert mem.conn.execute("SELECT 1 FROM memory_validations WHERE memory_id=?", (mid,)).fetchone()
     assert _clean(mem, mid, last).deleted == 1
     assert _get(mem, "dual")["reason"] == "key_not_registered"
     assert not mem.conn.execute("SELECT 1 FROM memory_embeddings WHERE memory_id=?", (mid,)).fetchone()
+    assert not mem.conn.execute("SELECT 1 FROM memory_validations WHERE memory_id=?", (mid,)).fetchone()
 
 
 @pytest.mark.parametrize("failure", ["UPDATE ON shared_revisions", "INSERT ON hygiene_audit_log"])
@@ -85,10 +91,32 @@ def test_hygiene_rolls_back_memory_key_and_log_together(mem, failure):
     assert not mem.conn.execute("SELECT 1 FROM hygiene_audit_log").fetchone()
 
 
-def test_trim_excludes_unpinned_current_ids_from_ttl_and_newest_budget(mem, monkeypatch):
+@pytest.mark.parametrize("hard_expiry", [False, True])
+def test_trim_hard_expiry_preserves_unpinned_current_key(mem, monkeypatch, hard_expiry):
+    monkeypatch.setenv("MNEMOSYNE_WM_HARD_EXPIRY", "1" if hard_expiry else "0")
+    monkeypatch.setattr(beam, "WORKING_MEMORY_TTL_HOURS", 24)
+    monkeypatch.setattr(beam, "WORKING_MEMORY_MAX_ITEMS", 100)
+    mid = _put(mem, "old")
+    with mem.conn:
+        mem.conn.execute("""
+            UPDATE working_memory SET pinned=0, timestamp=datetime('now', '-48 hours') WHERE id=?
+        """, (mid,))
+        mem.conn.executemany("""
+            INSERT INTO working_memory (id, content, timestamp, session_id)
+            VALUES (?, 'ordinary', datetime('now', ?), 'mcp_default')
+        """, [("expired", "-48 hours"), ("fresh", "-1 hour")])
+    mem.beam._trim_working_memory()
+    expected = {mid: 0, "fresh": 0}
+    if not hard_expiry:
+        expected["expired"] = 0
+    assert dict(mem.conn.execute("SELECT id, pinned FROM working_memory")) == expected
+    assert _get(mem, "old")["memory_id"] == mid
+
+
+def test_trim_excludes_unpinned_current_ids_from_newest_budget(mem, monkeypatch):
+    monkeypatch.setenv("MNEMOSYNE_WM_HARD_EXPIRY", "0")
     old = _put(mem, "expired")
     recent = _put(mem, "recent")
-    monkeypatch.setattr(beam, "WORKING_MEMORY_TTL_HOURS", 24)
     monkeypatch.setattr(beam, "WORKING_MEMORY_MAX_ITEMS", 1)
     with mem.conn:
         # Legacy slots may target unpinned rows with different historical IDs.

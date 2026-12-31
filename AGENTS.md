@@ -1,6 +1,6 @@
 # Mnemosyne 4.2.5 fork
 
-The deployment branch is `fix/v4.0.0-kg-extraction-transactions` in `TakashiSasaki/mnemosyne`. The historical branch name identifies the original fork point. The integrated upstream is `mnemosyne-oss/mnemosyne` commit `4ec2f8f5d310973f7bfd69740d7e84a3b12b3198` (package version 4.2.5). Keep fork work on the selected branch. Pushes to `upstream` and changes to the fork's `main` are outside this branch's workflow.
+The deployment branch is `fix/v4.0.0-kg-extraction-transactions` in `TakashiSasaki/mnemosyne`. The historical branch name identifies the original fork point. The integrated upstream is `mnemosyne-oss/mnemosyne` commit `35e8c484d5f9413adee66cfac93897e6cab59ca9` (package version 4.2.5). Keep fork work on the selected branch. Pushes to `upstream` and changes to the fork's `main` are outside this branch's workflow.
 
 The fork contains knowledge-graph write and extraction transaction fixes, a NumPy packaging dependency, and a working-memory trim fix that cascades to gists and other children once their last parent is removed. The trim fix applies to future eviction during writes. Existing orphan records can still be counted with diagnostic tools.
 
@@ -54,6 +54,6 @@ HERMES_HOME="$mnemo_test_dir" \
     tests/test_forget_gist_cascade.py tests/test_embeddings_fk_migration.py
 ```
 
-For an existing installation, pause writes and take a consistent backup of the default store, named banks, shared store, and bridge shared-key database before switching. Use a disposable copy for a candidate launch, then verify MCP discovery, synthetic writes and recall, and both configured API routes. Confirm the current embedding model and dimension before opening an existing store. The upstream guidance covers dimension mismatches and reindexing. [v4.0 migration](docs/migration-4.0.md)
+For an existing installation, pause writes and take a consistent backup of the default store (including shared_revisions), named banks, shared store, and a separate key database only for legacy installations before switching. Use a disposable copy for a candidate launch, then verify MCP discovery, synthetic writes and recall, and both configured API routes. Confirm the current embedding model and dimension before opening an existing store. The upstream guidance covers dimension mismatches and reindexing. [v4.0 migration](docs/migration-4.0.md)
 
 Opening a 4.0 database with 4.2.5 migrates CJK full-text triggers. Every direct writer must register `cjk_bigram`. Update all writers and maintenance tools together, reopen every bank, then restart the Go bridge after the backend because the tool catalog changed. Verify `initialize`, `tools/list`, search, shared-key reads and a snapshot restore before admitting writes. A downgrade would require a matching pre-migration data set and reconciliation of any later writes. See [upstream migration guidance](UPDATING.md).

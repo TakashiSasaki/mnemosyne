@@ -252,7 +252,14 @@ def apply_beam_batch(
     audit_event: Callable[..., Any] | None = None,
     extract_defaults_global: bool = False,
     write_policy: Any = None,
+    author_id: str | None = None,
+    author_type: str | None = None,
 ) -> dict[str, Any]:
+    identity = {
+        key: value
+        for key, value in (("author_id", author_id), ("author_type", author_type))
+        if value
+    }
     results: list[dict[str, Any]] = []
     audit_events: list[tuple[str, dict[str, Any]]] = []
     current = {"index": None, "action": None}
@@ -270,6 +277,7 @@ def apply_beam_batch(
                     remember_source_tool=remember_source_tool,
                     audit_events=audit_events,
                     extract_defaults_global=extract_defaults_global,
+                    identity=identity,
                 ))
     except Exception as exc:
         reason = _batch_failure_reason(exc)
@@ -309,6 +317,7 @@ def _apply_one(
     remember_source_tool: str,
     audit_events: list[tuple[str, dict[str, Any]]],
     extract_defaults_global: bool,
+    identity: dict[str, str],
 ) -> dict[str, Any]:
     index = op["index"]
     action = op["action"]
@@ -330,6 +339,7 @@ def _apply_one(
             extract=extract,
             metadata=metadata,
             veracity=veracity,
+            **identity,
         )
         if memory_id is None:
             raise BatchOperationError("write_policy_rejected")

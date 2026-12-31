@@ -155,6 +155,7 @@ def _hygiene_delete_cascade(
                 cursor.execute("DELETE FROM gists WHERE memory_id = ?", (memory_id,))
             BeamMemory._delete_derived_memory_rows(cursor, memory_id)
             BeamMemory._delete_orphaned_legacy_mirror(cursor, memory_id)
+            BeamMemory._delete_memory_validation_history(cursor, memory_id)
             if table_name in _HYGIENE_VEC_MIRRORS:
                 retire_deleted(conn, memory_id)
     except Exception:
