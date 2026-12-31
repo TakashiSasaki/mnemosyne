@@ -530,7 +530,13 @@ def _build_mcp_server() -> Server:
                 result, result_meta = _handle_get_with_full_get_v1(arguments, extra_ids)
             else:
                 result = handle_tool_call(tool_name, arguments)
-            content = [TextContent(type="text", text=json.dumps(result, indent=2, default=str))]
+            # The internal history response may hold hundreds of Unicode
+            # revisions. Avoid expanding every CJK character to a JSON escape.
+            if tool_name == "mnemosyne_host_shared_get":
+                text = json.dumps(result, ensure_ascii=False, separators=(",", ":"), default=str)
+            else:
+                text = json.dumps(result, indent=2, default=str)
+            content = [TextContent(type="text", text=text)]
             if tool_name == "mnemosyne_batch":
                 # Preserve the batch envelope's deliberately narrow contract.
                 error_code = result.get("error") if isinstance(result, dict) else None

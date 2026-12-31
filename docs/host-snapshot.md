@@ -43,3 +43,46 @@ Each store checks `working_memory` and `episodic_memory` via existence predicate
 
 - **Snapshot logging**: After publishing a snapshot, `host_snapshot` logs the aggregate diagnostic counts and logs a warning when `target_neither > 0` without mutating data or failing the backup.
 - **Restore compatibility**: Historic format `1` snapshots without `shared_key_diagnostics` continue to pass full file-checksum, SQLite integrity, and `state` verification. When `shared_key_diagnostics` is present, `restore` validates that it is an object with the exact diagnostic keys, non-negative integer values (rejecting `null`, booleans, strings, floats, negatives, and missing/extra keys), and exact equality with recomputed read-only diagnostics from the staged databases.
+
+## Offline migration of a unified default bank
+
+Use a matching build of this fork and the Go bridge. Keep the legacy service
+and its settings available for rollback. Use separate new paths for every
+snapshot, conversion and restore. Restrict them to the service account.
+
+1. Rehearse with a verified format 1 snapshot. Stop the bridge, backend and
+   other writers before taking the final coordinated snapshot. Preserve this
+   snapshot and the old runtime. Use the service's maintenance lock.
+2. Run the conversion with the new Python environment.
+
+```sh
+umask 077
+"$python" -IB -m mnemosyne.host_migrate_keys --snapshot "$v1" --into "$new_data"
+```
+
+The tool restores the old databases privately, merges the history and live
+slots into the default database, then reconstructs both legacy row streams
+and compares the full ordered digests against the old manifest. It rejects
+unrepresentable differences and keys still in the separate surface store.
+The historical ID and the current reference may differ. Check the reported
+`missing_or_changed_targets` before activation. A missing target remains
+reserved. Do not derive a new slot from arbitrary user-provided metadata.
+
+3. Snapshot the converted directory and verify a format 2 restore before
+   activation. Keep all non-database configuration, external blobs and
+   credentials in their existing locations. Move the previous SQLite files
+   and any sidecars together, outside the live data directory. Never mix
+   an old WAL with a replacement DB.
+4. Start the default-bank backend with `MNEMOSYNE_CORE_SHARED_KEYS=1` and
+   the bridge with `--unify-shared-to-default`. Only the bridge should face
+   clients. Its two private backend calls publish and read keys in the default
+   bank. Confirm the public catalog and previous keyed reads before admitting
+   writes. After new writes, reconcile them before reverting to an old copy.
+
+For a format 1 logical daily restore without a native manifest, first take
+a native format 1 snapshot of the offline restored directory. For a fresh
+deployment with no default or key database, set the intended embedding model
+and dimension, then run `"$python" -IB -m mnemosyne.host_migrate_keys --init-empty "$data"`
+before startup. This mode is never a recovery path for a missing key DB.
+The ordinary MCP JSON export omits the revision table and forgotten content.
+Use the coordinated snapshot or the host's complete daily archive for recovery.

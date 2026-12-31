@@ -40,6 +40,7 @@ from mnemosyne.core.beam import (
     _session_scope_params,
 )
 
+from mnemosyne import host_shared_mcp as _host_shared_mcp
 from mnemosyne.tool_schemas import ALL_TOOL_SCHEMAS
 from mnemosyne.batch_tool import (
     BatchValidationError,
@@ -752,6 +753,9 @@ def _handle_validate(arguments: Dict[str, Any]) -> Dict[str, Any]:
                 conn.execute("DELETE FROM working_memory WHERE id = ?", (memory_id,))
                 target_beam._delete_derived_memory_rows(conn, memory_id)
                 target_beam._delete_orphaned_legacy_mirror(conn, memory_id)
+                if store == "private" and bank == "default":
+                    from mnemosyne.host_shared import retire_deleted
+                    retire_deleted(conn, memory_id)
             elif action == "update":
                 target_beam._apply_validated_update(memory_id, prev_content, new_content, validator)
             elif action == "invalidate":
@@ -1611,6 +1615,8 @@ def handle_tool_call(name: str, arguments: Dict[str, Any]) -> Dict[str, Any]:
     Raises:
         ValueError: If tool name is unknown
     """
+    if name in (_host_shared_mcp.GET, _host_shared_mcp.REMEMBER) and _host_shared_mcp.enabled():
+        return _host_shared_mcp.call(name, arguments, _create_instance)
     handler = _TOOL_HANDLERS.get(name)
     if handler is None:
         raise ValueError(f"Unknown tool: {name}. Available: {list(_TOOL_HANDLERS.keys())}")
@@ -1625,7 +1631,10 @@ def get_tool_definitions() -> List[Dict[str, Any]]:
     handler would be selectable in ``tools/list`` but would fail every
     ``tools/call`` with ``Unknown tool``, so it is filtered out here (#728).
     """
-    return [t for t in TOOLS if t["name"] in _TOOL_HANDLERS]
+    tools = [t for t in TOOLS if t["name"] in _TOOL_HANDLERS]
+    if _host_shared_mcp.enabled():
+        tools.extend(_host_shared_mcp.definitions())
+    return tools
 
 
 # Keep the exact pre-lazy-import star-import surface.  ``Mnemosyne`` remains
