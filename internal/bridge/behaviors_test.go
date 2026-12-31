@@ -99,6 +99,7 @@ func (mf *mnemosyneFixture) serve(w http.ResponseWriter, r *http.Request) {
 					"properties": map[string]any{
 						"query": map[string]any{"type": "string"}, "limit": map[string]any{"type": "integer"}, "bank": map[string]any{"type": "string"},
 						"from_date": map[string]any{"type": "string"}, "to_date": map[string]any{"type": "string"}, "source": map[string]any{"type": "string"},
+						"veracity": map[string]any{"type": "string"}, "memory_type": map[string]any{"type": "string"},
 					},
 					"required": []string{"query"},
 				},
@@ -579,6 +580,7 @@ func TestRecallFiltersSurviveFallbackAndIdentifierRescue(t *testing.T) {
 			args := map[string]any{
 				"query": "release_425 smoke", "bank": "default",
 				"from_date": "2026-12-01", "to_date": "2026-12-06", "source": " exact ",
+				"veracity": "stated", "memory_type": "decision",
 			}
 			out := callToolJSON(t, s.URL, name, args)
 			if out["count"] != float64(0) {
@@ -588,7 +590,7 @@ func TestRecallFiltersSurviveFallbackAndIdentifierRescue(t *testing.T) {
 			defer mf.mu.Unlock()
 			var fallback, rescue bool
 			for _, sent := range mf.recallCalls {
-				for _, field := range []string{"bank", "from_date", "to_date", "source"} {
+				for _, field := range []string{"bank", "from_date", "to_date", "source", "veracity", "memory_type"} {
 					if sent[field] != args[field] {
 						t.Errorf("lost %s in backend call %v", field, sent)
 					}

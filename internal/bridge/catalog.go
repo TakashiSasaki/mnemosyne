@@ -12,10 +12,10 @@ import (
 
 // Normalized catalog of the 4.2.5 host fork with the pinned MCP SDK.
 // Warn on startup drift. Reconnects must match the actual startup catalog.
-const expectedCatalogFingerprint = "f2deb53b92d845efe911c0638659eb62b1f99f9bd68ef0f783c8a6a1d450c967"
+const expectedCatalogFingerprint = "fc6e254b31d40229adbe7ddf2e52d650a8ce2c157a1937ff29934d7ee82021ca"
 
 // Core advertises its two private key operations only in unified mode.
-const expectedCoreKeysFingerprint = "1286d65c7e1a486de0eacf6aa61b0823bba4db1e0c711c00b9e57470b134dc8c"
+const expectedCoreKeysFingerprint = "599495383bf14a52be719d53995b5db4c3e91662990e0ce0a8ac318c671ed33e"
 
 type backendCatalog struct {
 	tools, prompts []json.RawMessage

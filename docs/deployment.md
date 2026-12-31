@@ -33,7 +33,7 @@ Before retiring a client, check for older stores, blobs, plugins or model files 
 
 ## Unified shared keys
 
-The example units use a separate shared store. To use the unified default bank, prepare the data **before starting the new release**. This also applies to existing installations running an older bridge with `--unify-shared-to-default`.
+The example units use a separate shared store. If the default bank already stores keys in `shared_revisions` (snapshot format 2), keep the unified settings and [switch releases](#switch-a-release-with-a-compatible-database) without repeating the migration. For a fresh unified installation or an upgrade from bridge-managed keys, prepare the data **before starting the new release**.
 
 1. For an upgrade, rehearse on a copy. Pause clients and all writers, drain ongoing calls and take a final coordinated v1 snapshot with the old release. Save the old release path, configuration and non-SQLite data. Stop the timers, maintenance jobs, bridge and backend before switching data or executables.
 2. Run the new release's offline converter on the verified v1 snapshot. It restores into a new directory, checks every slot and history field, and preserves the original snapshot. Review target discrepancies in its report. A historical ID can differ from the live ID after an earlier bank move. A missing or edited backing row remains reserved. Resolve any keys that still depend exclusively on the separate surface before converting.
@@ -86,9 +86,13 @@ Preserve `--max-write-chars 65000 --max-shared-write-chars 65020` when overridin
 
 In the private `$mnemo_config/env` file, set `OPENAI_API_KEY` and change `MNEMOSYNE_NO_EMBEDDINGS` to `false` to enable direct embeddings. The example uses `text-embedding-3-small` with dimension 1536 and an 8191-byte per-input cap. Long documents are split on UTF-8 character boundaries, each section is embedded, and the existing indexes store a normalized average. The document and full-text index retain the entire text. Reuse the same model, dimension and prefixes when migrating an existing index.
 
-Set `MNEMOSYNE_LLM_API_KEY` and change `MNEMOSYNE_LLM_ENABLED` to `true` to enable the Chat Completions route through the local proxy. The proxy translates the legacy parameters for `gpt-6-luna`. Restart the upstream and bridge after editing the file. Keep the environment file and API keys on the destination host. The example sets working-memory retention to 4320 hours. Select the host's retention policy in the same file.
+Set `MNEMOSYNE_LLM_API_KEY` and change `MNEMOSYNE_LLM_ENABLED` to `true` to enable the Chat Completions route through the local proxy. The proxy translates the legacy parameters for `gpt-6-luna`. Restart the upstream and bridge after editing the file. Keep the environment file and API keys on the destination host.
 
 Check the effective configuration before sending a test request. In 4.2.5 a nonempty `llm_base_url` in `data/config.yaml` overrides the environment. Leave that YAML field empty to honor `MNEMOSYNE_LLM_BASE_URL=http://127.0.0.1:8798/v1`. Verify Chat Completions through the proxy and direct embeddings separately on synthetic data.
+
+### Working-memory retention
+
+The example sets `MNEMOSYNE_WM_TTL_HOURS=4320` (180 days). With the default `MNEMOSYNE_WM_HARD_EXPIRY=0`, unsummarized working memories survive that age threshold. The row limit still applies. Automatic trimming protects current unified key targets, including unpinned rows. Monitor working-memory counts and disk usage after upgrading. Set `MNEMOSYNE_WM_HARD_EXPIRY=1` only if the site's policy allows age-based deletion of unsummarized notes.
 
 ### HTTPS or Secure MCP Tunnel
 
@@ -172,6 +176,8 @@ To activate a verified restore, first stop the snapshot and backfill timers and 
 5. An older core cannot safely write the migrated databases. A downgrade requires the matching pre-migration data and configuration. Preserve and reconcile any subsequent writes before restoring an earlier snapshot.
 
 ## Switch a release with a compatible database
+
+The new [recall filters](behaviors.md) change the backend catalog even though Core still reports 4.2.5. Restart the bridge with the backend in the same maintenance window. Compare `catalog_fingerprint` in `/healthz` with the [pinned value](../internal/bridge/catalog.go) for the active mode before resuming clients. Use `expectedCoreKeysFingerprint` when `core_shared_keys` is true and `expectedCatalogFingerprint` otherwise.
 
 Build and test the candidate in a new release directory. Take a fresh backup and save the previous `current` target. Stop the maintenance timers and services before changing the active release. Put the candidate unit files in the user unit directory and move the release symlink atomically.
 

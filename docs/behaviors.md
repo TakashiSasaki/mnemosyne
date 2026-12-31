@@ -2,7 +2,11 @@
 
 The host bundle targets the Mnemosyne 4.2.5 fork. The original observations below were made on 4.0.0.
 
-The 4.2.5 catalog adds `from_date`, `to_date` and `source` to recall, and `force` to hygiene cleanup. Both `mnemosyne_recall` and `mnemosyne_recall_full` retain caller filters during token decomposition and exact-identifier retries. Identifier retries adjust only the result limit and ranking weights. The bridge warns on a startup catalog mismatch and rejects a different catalog during reconnection. Restart it after upgrading the backend.
+The pinned Core adds two exact-match filters to `mnemosyne_recall` and `mnemosyne_recall_full`. Use `veracity` for the confidence label (e.g. `stated`) and `memory_type` for the content category (e.g. `decision`). Combine them with `from_date`, `to_date` and `source` to narrow ordinary memories. Both tools retain caller filters during token decomposition and exact-identifier retries. Identifier retries adjust only the result limit and ranking weights.
+
+Structured MEMORIA supplements remain eligible alongside filtered results. The public `mnemosyne_shared_recall` schema omits both new filters even in unified mode. Working-memory CJK bigram matching remains opt-in (`MNEMOSYNE_WM_CJK_BIGRAM=1`). Check long-note queries through the bridge to include its re-ranking in the comparison.
+
+The 4.2.5 catalog also supports `force` for hygiene cleanup. The bridge warns on a startup catalog mismatch and rejects a different catalog during reconnection. Restart it after upgrading the backend.
 
 | # | Behaviour | Layer | Status | Implementation Summary |
 |---|---|---|---|---|
