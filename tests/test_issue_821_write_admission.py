@@ -418,8 +418,8 @@ def test_direct_core_and_mcp_canonical_and_scratchpad_rejections_are_atomic(
             mcp_tools.handle_tool_call("mnemosyne_scratchpad_write", {"content": marker}),
         ]
     assert responses == [
-        {"status": "filtered", "store": "canonical"},
-        {"status": "filtered", "store": "canonical"},
+        {"status": "filtered", "owner_id": "default", "bank": "default", "store": "canonical"},
+        {"status": "filtered", "owner_id": "default", "bank": "default", "store": "canonical"},
         {"status": "filtered", "store": "scratchpad"},
     ]
     assert marker not in json.dumps(responses)
