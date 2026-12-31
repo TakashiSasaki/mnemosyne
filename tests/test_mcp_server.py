@@ -256,7 +256,7 @@ class TestToolHandlers:
         })
         assert retired == {
             "retired": True, "owner_id": "owner-a", "category": "identity",
-            "name": "name", "store": "canonical",
+            "name": "name", "store": "canonical", "bank": "default",
         }
         assert handle_tool_call("mnemosyne_recall_canonical", {
             "category": "identity", "name": "name",
