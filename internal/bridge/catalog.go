@@ -15,7 +15,7 @@ import (
 const expectedCatalogFingerprint = "f2deb53b92d845efe911c0638659eb62b1f99f9bd68ef0f783c8a6a1d450c967"
 
 // Core advertises its two private key operations only in unified mode.
-const expectedCoreKeysFingerprint = expectedCatalogFingerprint
+const expectedCoreKeysFingerprint = "1286d65c7e1a486de0eacf6aa61b0823bba4db1e0c711c00b9e57470b134dc8c"
 
 type backendCatalog struct {
 	tools, prompts []json.RawMessage
