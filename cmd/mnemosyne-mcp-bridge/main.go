@@ -70,10 +70,10 @@ func run() error {
 	recallCap := flag.Int("recall-cap", bridge.DefaultRecallCap, "upstream recall content cap in characters (should match MNEMOSYNE_RECALL_CONTENT_CAP)")
 	maxWriteChars := flag.Int("max-write-chars", bridge.DefaultMaxWriteChars, "maximum characters accepted for new/updated memories (<0 disables)")
 	maxSharedWriteChars := flag.Int("max-shared-write-chars", bridge.DefaultMaxSharedWriteChars, "maximum effective characters accepted for shared surface memories (<0 disables)")
-	sharedDBPath := flag.String("shared-db-path", os.Getenv("MNEMOSYNE_SHARED_DB_PATH"), "optional path to shared surface SQLite DB (auto-discovered from mnemosyne_shared_stats when empty)")
-	sharedKeysDBPath := flag.String("shared-keys-db-path", "", "optional path to bridge shared keys SQLite DB (defaults beside shared-db-path)")
+	sharedDBPath := flag.String("shared-db-path", os.Getenv("MNEMOSYNE_SHARED_DB_PATH"), "separate shared surface SQLite DB (auto-discovered when empty, ignored in unified mode)")
+	sharedKeysDBPath := flag.String("shared-keys-db-path", "", "separate shared key SQLite DB (defaults beside shared-db-path, ignored in unified mode)")
 	exportDir := flag.String("export-dir", "", "optional directory to confine mnemosyne_export/mnemosyne_import file paths")
-	unifySharedToDefault := flag.Bool("unify-shared-to-default", false, "route mnemosyne_shared_* and surface aliases to the unified default bank")
+	unifySharedToDefault := flag.Bool("unify-shared-to-default", false, "use the default bank for shared tools and aliases, including Core-managed keys (requires the matching Core fork)")
 	showVersion := flag.Bool("version", false, "print version and Git build identity")
 	flag.Parse()
 	if *showVersion {
@@ -120,6 +120,7 @@ func run() error {
 		SharedKeysDBPath:     *sharedKeysDBPath,
 		ExportDir:            *exportDir,
 		UnifySharedToDefault: *unifySharedToDefault,
+		CoreSharedKeys:       *unifySharedToDefault,
 	})
 	if err != nil {
 		return err

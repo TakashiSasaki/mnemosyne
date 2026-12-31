@@ -17,14 +17,14 @@ client (Antigravity / ChatGPT tunnel / Caddy HTTPS / Hermes MCP)
    - Enriches `mnemosyne_remember`, `mnemosyne_shared_remember`, `mnemosyne_recall`, `mnemosyne_shared_recall`, and `mnemosyne_validate` responses with `input_length`, `stored_length`, `content_length`, `recall_cap`, and `truncated` flags.
    - The installed service accepts 65,000 characters per note and reserves up to 20 extra characters for shared prefixes (`--max-write-chars=65000`, `--max-shared-write-chars=65020`). Running the binary without those flags uses the conservative 2,000 and 1,000 defaults. Shared writes return the full `stored_content`. Over-limit writes return split guidance.
 3. **Single-Call Shared Memory Readback (`B10`, `mnemosyne_shared_get` & `mnemosyne_get`)**:
-   - Adds `mnemosyne_shared_get` (`memory_id` or `key`) for pure-read, 1-call retrieval of shared surface memories (`sf_...` IDs and keyed rules) with strict store isolation (never reads private tenant banks).
+   - Adds `mnemosyne_shared_get` (`memory_id` or `key`) for one-call retrieval. The default installation uses a separate shared store. With `--unify-shared-to-default`, shared tools use the default bank.
    - Extends `mnemosyne_get` with `store='surface'|'private'` (and `bank='surface'|'shared'` alias + automatic `sf_...` shared lookup when `bank`/`store` are omitted) and enriches store/recall responses with `get_tool` and `get_arguments`.
 4. **Machine-Readable Write Rejections & Public Schema Enums (`B11`)**:
    - Publishes explicit `enum` lists for `kind` (`meta`, `preference`, `correction`, `identity`) and `veracity` (`stated`, `inferred`, `tool`, `imported`, `unknown`) in `tools/list`.
    - Aligns MCP `isError=true` with structured rejection payloads (`ok: false`, `stored: false`, `error_code`, `field`, `received`, `allowed_values`) so clients reliably distinguish saved vs rejected calls.
 5. **Keyed Shared Rule Revisions & Optimistic Concurrency (`B12`)**:
-   - Adds optional `key`, `expected_version`, and `expected_memory_id` to `mnemosyne_shared_remember` backed by persistent `bridge_shared_keys.db`.
-   - Re-sending the same `key` + body is an idempotent no-op (`revision_status='unchanged'`); updating the body supersedes the prior `sf_...` row cleanly (`revision_status='updated'`, active count = 1); stale revisions fail with `error_code='VERSION_CONFLICT'`.
+   - Adds optional `key`, `expected_version`, and `expected_memory_id` to `mnemosyne_shared_remember`. The same effective text and kind return `unchanged`. A new revision returns `updated`, and stale expectations return `VERSION_CONFLICT`.
+   - In unified mode Core commits the memory and its revision history in the default bank. The bridge opens no SQLite database. Existing unified installations need an [offline migration](docs/deployment.md#unified-shared-keys) before upgrading. Separate shared stores continue to use `bridge_shared_keys.db`.
 6. **Composite Full-Text Recall (`B3`, `mnemosyne_recall_full`)**:
    - Adds `mnemosyne_recall_full`, which runs hybrid `mnemosyne_recall` and automatically fetches full, untruncated `content` (and `metadata`) via `mnemosyne_get` for each hit in a single call.
 7. **Metadata & Attribution Normalization (`B4`, `B5`)**:

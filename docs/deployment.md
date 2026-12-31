@@ -31,6 +31,31 @@ The service units select `MNEMOSYNE_STANDALONE=1` before starting Python in isol
 
 Before retiring a client, check for older stores, blobs, plugins or model files in its home and preserve any needed data. Back up non-SQLite assets separately. Test a cold start, reads and writes, retrieval, embedding recovery, a snapshot and its restore with the client directories unavailable. Check any tunnel supervisor for inherited client paths too. No agent needs direct access to the service's data directory or provider credentials.
 
+## Unified shared keys
+
+The example units use a separate shared store. To use the unified default bank, prepare the data **before starting the new release**. This also applies to existing installations running an older bridge with `--unify-shared-to-default`.
+
+1. For an upgrade, rehearse on a copy. Pause clients and all writers, drain ongoing calls and take a final coordinated v1 snapshot with the old release. Save the old release path, configuration and non-SQLite data. Stop the timers, maintenance jobs, bridge and backend before switching data or executables.
+2. Run the new release's offline converter on the verified v1 snapshot. It restores into a new directory, checks every slot and history field, and preserves the original snapshot. Review target discrepancies in its report. A historical ID can differ from the live ID after an earlier bank move. A missing or edited backing row remains reserved. Resolve any keys that still depend exclusively on the separate surface before converting.
+
+```bash
+mnemo_python="$mnemo_release/core/bin/python"
+MNEMOSYNE_STANDALONE=1 "$mnemo_python" -I -m mnemosyne.host_migrate_keys \
+  --snapshot "$mnemo_home/backups/host-snapshots/<v1-archive>" \
+  --into "$mnemo_home/verified-unified-data"
+```
+
+3. Follow the [restore procedure](#restore-and-roll-back) to switch the entire data directory, preserving configuration and non-SQLite files. Keep the old directory together with all sidecars. The new layout has `shared_revisions` in the default `mnemosyne.db`. Keep the separate surface database for historical data. Leave `shared/bridge_shared_keys.db` and its sidecars in the old directory.
+4. **Fresh installation only**. Skip steps 1–3 and initialize the empty store once with the following command.
+
+```bash
+MNEMOSYNE_STANDALONE=1 "$mnemo_release/core/bin/python" -I -m mnemosyne.host_migrate_keys \
+  --init-empty "$mnemo_home/data"
+```
+
+5. Set `MNEMOSYNE_CORE_SHARED_KEYS=1` in the backend environment file and add `--unify-shared-to-default` to the bridge's effective `ExecStart` using a systemd override. Keep its other settings, including the maintenance lock. The bridge ignores both SQLite path flags in this mode. Keep the backend on loopback and expose only the bridge to clients. Restart the matching backend and bridge together. The bridge refuses to start if the modes disagree or if the backend lacks either private tool.
+6. Check `/healthz` for `core_shared_keys=true` and `ready=true`. Verify public keyed reads, history and known IDs. Test a synthetic create, compare-and-set update, stale write, deletion and re-creation on a disposable copy. Take a v2 snapshot and verify restore before resuming normal operation. A rollback requires the old binaries, configuration and matching v1 data. Reconcile subsequent writes first.
+
 ## Install and start a new host
 
 The following installs the default units for a fresh account. On an existing stack, review the effective units and overrides with `systemctl --user cat` and use the release-switch procedure below.
@@ -93,7 +118,7 @@ Use the destination's `curl` executable path in `ExecStartPre`. The HTTP readine
 
 ## Daily SQLite backup
 
-The installed bridge and snapshot service share the lock at `%t/mnemosyne-maintenance.lock`. Route shared-key writes through the bridge so the full update stays inside the lock. The default, named-bank and shared DBs and the bridge's shared-key history DB are backed up together.
+The installed bridge and snapshot service share the lock at `%t/mnemosyne-maintenance.lock`. The backup includes the default, named-bank and separate shared databases. Format 1 also captures the bridge key database. Format 2 includes the unified revision table in the default bank and rejects a leftover bridge key database or its sidecars.
 
 After the deployment check has initialized both stores, take a backup and enable the daily timer.
 
@@ -142,7 +167,7 @@ To activate a verified restore, first stop the snapshot and backfill timers and 
 
 1. Test the release on a restored snapshot first. Check embedding dimensions, vector type, model, retention, and the LLM route. Keep the existing shared-store mode. Sites using `--unify-shared-to-default` must preserve that option in their bridge service override.
 2. Pause clients and scheduled writers. Drain operations, stop the bridge and backend, and take a final coordinated snapshot including every named bank and the shared-key history. Save the configuration and any files outside the snapshot separately.
-3. Restore to a new private directory. Run the 4.2.5 core's `init_beam` for each memory database with the intended settings. Check SQLite integrity, row counts and shared-key digests. CJK indexing installs triggers that call `cjk_bigram`. All direct writers must register this function. Keep the key index separate from the memory databases.
+3. Restore to a new private directory. Run the 4.2.5 core's `init_beam` for each memory database with the intended settings. Check SQLite integrity, row counts and shared-key digests. CJK indexing installs triggers that call `cjk_bigram`. All direct writers must register this function. For an older unified store complete the [key migration](#unified-shared-keys) before starting the new bridge.
 4. Switch the data directory, executable paths and maintenance interpreters while clients are paused. Start the backend, verify MCP, then start a fresh bridge. Its previous session cannot reconnect across this catalog change. Use the checks below, verify a snapshot restore and resume clients and scheduled jobs.
 5. An older core cannot safely write the migrated databases. A downgrade requires the matching pre-migration data and configuration. Preserve and reconcile any subsequent writes before restoring an earlier snapshot.
 
@@ -193,7 +218,7 @@ In an isolated mount and network namespace, start the installed executables with
 
 Check the bridge's `/healthz` response and run `mnemosyne-check-host` without its optional write probe. The script checks bridge discovery, tool listing and statistics. For a direct backend check, send MCP `initialize` and `notifications/initialized`, then call `tools/list`. A plain GET to the backend MCP endpoint can return HTTP 400 while the backend is healthy. Use the same verified protocol check when restoring a previous release.
 
-The bridge validates shared writes before retiring older records and keeps key slots consistent with deletions from the default bank. Full-text expansion can use the core's optional `fullGetV1` extension. Individual lookups cover records omitted by older cores. See [bridge behavior](behaviors.md) for the response and logging contracts.
+Core manages revisions and deletions in unified mode. Full-text expansion can use the core's optional `fullGetV1` extension. Individual lookups cover records omitted by older cores. See [bridge behavior](behaviors.md) for the response and logging contracts.
 
 ## Embedding repair and failure logs
 

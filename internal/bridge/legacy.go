@@ -23,6 +23,15 @@ import (
 const maxResponseBytes = 10 << 20
 const callRefHeader = "X-Mcp-Call-Ref"
 
+func backendResponseLimit(method string, params any) int {
+	// A complete key history may include both the body and its prefixed
+	// content, escaped again inside the MCP text result.
+	if p, ok := params.(*mcp.CallToolParams); method == "tools/call" && ok && p != nil && p.Name == coreSharedGet {
+		return 64 << 20
+	}
+	return maxResponseBytes
+}
+
 // HTTP errors are separate from broken protocol sessions. In particular, a
 // rate-limited request must not tear down every caller's backend connection.
 type backendHTTPError struct{ Status int }
@@ -113,13 +122,14 @@ func (c *legacyClient) send(ctx context.Context, method string, params any, isCa
 	}
 	expected, _ := json.Marshal(id)
 	contentType, _, _ := mime.ParseMediaType(response.Header.Get("Content-Type"))
-	reader := io.LimitReader(response.Body, maxResponseBytes+1)
+	limit := backendResponseLimit(method, params)
+	reader := io.LimitReader(response.Body, int64(limit)+1)
 	if contentType == "application/json" {
 		data, err := io.ReadAll(reader)
 		if err != nil {
 			return nil, err
 		}
-		if len(data) > maxResponseBytes {
+		if len(data) > limit {
 			return nil, errors.New("backend response exceeds size limit")
 		}
 		result, matched, err := decodeRPCResponse(data, expected)
@@ -132,7 +142,7 @@ func (c *legacyClient) send(ctx context.Context, method string, params any, isCa
 		return nil, errors.New("unsupported backend response content type")
 	}
 	scanner := bufio.NewScanner(reader)
-	scanner.Buffer(make([]byte, 4096), maxResponseBytes)
+	scanner.Buffer(make([]byte, 4096), limit)
 	var data []string
 	for scanner.Scan() {
 		line := scanner.Text()

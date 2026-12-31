@@ -165,6 +165,9 @@ type Config struct {
 	SharedKeysDBPath     string
 	ExportDir            string
 	UnifySharedToDefault bool
+	// The CLI always sets CoreSharedKeys in unified mode. Older embedded
+	// callers may still exercise the bridge-managed key store explicitly.
+	CoreSharedKeys bool
 }
 
 // Bridge owns a backend session and a snapshot of its tools and prompts.
@@ -176,6 +179,7 @@ type Bridge struct {
 	hasSharedForgetTool  bool
 	exportDir            string
 	unifySharedToDefault bool
+	coreSharedKeys       bool
 	logger               *slog.Logger
 	timeout              time.Duration
 	version              string
@@ -205,6 +209,9 @@ func (b *Bridge) limits() behaviorLimits {
 // New connects, initializes the legacy backend, and imports its catalog.
 // Catalog discovery is read-only. A partially retrieved catalog is never served.
 func New(ctx context.Context, cfg Config) (_ *Bridge, err error) {
+	if cfg.CoreSharedKeys && !cfg.UnifySharedToDefault {
+		return nil, errors.New("Core-managed shared keys require the unified default bank")
+	}
 	u, err := url.Parse(cfg.BackendURL)
 	if err != nil || u.Host == "" || (u.Scheme != "http" && u.Scheme != "https") || u.User != nil || u.Fragment != "" || u.RawQuery != "" {
 		return nil, errors.New("backend must be an http(s) URL without userinfo, query, or fragment")
@@ -270,18 +277,7 @@ func New(ctx context.Context, cfg Config) (_ *Bridge, err error) {
 	if cfg.MaxSharedWriteChars == 0 {
 		cfg.MaxSharedWriteChars = DefaultMaxSharedWriteChars
 	}
-	shStore, err := newSharedStore(cfg.SharedDBPath, cfg.SharedKeysDBPath)
-	if err != nil {
-		_ = session.closeWithin(startup)
-		return nil, fmt.Errorf("initialize shared store: %w", err)
-	}
-	if cfg.UnifySharedToDefault {
-		shStore.pathMu.Lock()
-		shStore.sharedDBPath = ""
-		shStore.pathMu.Unlock()
-	}
 	b := &Bridge{
-		sharedStore:          shStore,
 		timeout:              cfg.RequestTimeout,
 		logger:               cfg.Logger,
 		version:              cfg.Version,
@@ -291,6 +287,7 @@ func New(ctx context.Context, cfg Config) (_ *Bridge, err error) {
 		maxSharedWriteChars:  cfg.MaxSharedWriteChars,
 		exportDir:            strings.TrimSpace(cfg.ExportDir),
 		unifySharedToDefault: cfg.UnifySharedToDefault,
+		coreSharedKeys:       cfg.CoreSharedKeys,
 	}
 	defer func() {
 		// SDK registration rejects malformed schemas with a panic. Surface that as
@@ -306,9 +303,13 @@ func New(ctx context.Context, cfg Config) (_ *Bridge, err error) {
 		}
 	}()
 	b.catalogFingerprint = hex.EncodeToString(catalog.fingerprint[:])
-	if b.catalogFingerprint != expectedCatalogFingerprint {
+	expected := expectedCatalogFingerprint
+	if cfg.CoreSharedKeys {
+		expected = expectedCoreKeysFingerprint
+	}
+	if b.catalogFingerprint != expected {
 		b.logger.Warn("backend catalog differs from release at startup",
-			"expected_fingerprint", expectedCatalogFingerprint,
+			"expected_fingerprint", expected,
 			"current_fingerprint", b.catalogFingerprint)
 	}
 	info := catalog.info
@@ -340,8 +341,8 @@ func New(ctx context.Context, cfg Config) (_ *Bridge, err error) {
 	}
 	b.registerGuideResource()
 	var recallSchema json.RawMessage
+	seen := map[string]bool{}
 	if caps.Tools != nil {
-		seen := map[string]bool{}
 		for _, raw := range catalog.tools {
 			var tool mcp.Tool
 			if err := json.Unmarshal(raw, &tool); err != nil {
@@ -358,6 +359,11 @@ func New(ctx context.Context, cfg Config) (_ *Bridge, err error) {
 				return nil, errors.New("backend tools have missing or duplicate names")
 			}
 			seen[tool.Name] = true
+			if tool.Name == coreSharedGet || tool.Name == coreSharedRemember {
+				// Private Core operations bypass the public tool prechecks.
+				// Never register either tool on the bridge, even in legacy mode.
+				continue
+			}
 			if tool.Name == "mnemosyne_recall" {
 				recallSchema = fields["inputSchema"]
 			}
@@ -376,6 +382,24 @@ func New(ctx context.Context, cfg Config) (_ *Bridge, err error) {
 			sharedGetTool := buildSharedGetTool(b.limits())
 			b.server.AddTool(sharedGetTool, b.callSharedGet)
 			b.tools++
+		}
+	}
+	if cfg.CoreSharedKeys && (!seen[coreSharedGet] || !seen[coreSharedRemember] ||
+		!seen["mnemosyne_shared_remember"] || !seen["mnemosyne_get"] || seen["mnemosyne_shared_get"]) {
+		return nil, errors.New("unified shared keys require the matching Core catalog with private shared get and remember tools")
+	}
+	if !cfg.CoreSharedKeys {
+		// A legacy bridge key DB in a migrated directory would make the
+		// backup layout ambiguous. Check the catalog before creating files.
+		if seen[coreSharedGet] || seen[coreSharedRemember] {
+			return nil, errors.New("Core-managed shared keys require --unify-shared-to-default")
+		}
+		b.sharedStore, err = newSharedStore(cfg.SharedDBPath, cfg.SharedKeysDBPath)
+		if err != nil {
+			return nil, fmt.Errorf("initialize shared store: %w", err)
+		}
+		if cfg.UnifySharedToDefault {
+			b.sharedStore.sharedDBPath = ""
 		}
 	}
 	if caps.Prompts != nil {
@@ -766,6 +790,7 @@ func (b *Bridge) Handler() http.Handler {
 			"tools":               b.tools,
 			"prompts":             b.prompts,
 			"catalog_fingerprint": b.catalogFingerprint,
+			"core_shared_keys":    b.coreSharedKeys,
 			"backend":             status,
 		})
 	}

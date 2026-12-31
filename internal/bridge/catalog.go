@@ -14,6 +14,9 @@ import (
 // Warn on startup drift. Reconnects must match the actual startup catalog.
 const expectedCatalogFingerprint = "f2deb53b92d845efe911c0638659eb62b1f99f9bd68ef0f783c8a6a1d450c967"
 
+// Core advertises its two private key operations only in unified mode.
+const expectedCoreKeysFingerprint = expectedCatalogFingerprint
+
 type backendCatalog struct {
 	tools, prompts []json.RawMessage
 	info           mcp.InitializeResult

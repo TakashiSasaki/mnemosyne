@@ -169,7 +169,7 @@ func adjustToolDefinition(tool *mcp.Tool, lim behaviorLimits) {
 				fmt.Sprintf(" Security: output_path is confined to .json files inside %s (bare filenames like 'backup.json' are placed inside that directory; path traversal outside it is rejected).", lim.ExportDir)
 		}
 		tool.Description = strings.TrimSpace(tool.Description) +
-			" Note: JSON export (schema v1.3) includes canonical_facts, but does NOT include bridge-managed shared key slots/history (bridge_shared_keys.db); use host_snapshot for coordinated full backups."
+			" JSON export (schema v1.3) includes canonical_facts and omits the shared key registry and revision history. Use host_snapshot for full backups."
 	case "mnemosyne_import":
 		if lim.ExportDir != "" {
 			tool.Description = strings.TrimSpace(tool.Description) +

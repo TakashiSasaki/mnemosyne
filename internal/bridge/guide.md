@@ -21,10 +21,11 @@ This Mnemosyne MCP server serves persistent cross-session and cross-agent memory
 3. **Ephemeral Scratchpad (`mnemosyne_scratchpad_write`)**:
    - Temporary session-only working notes not intended for long-term consolidation.
 4. **Backup Scope Note**:
-   - `mnemosyne_export` (JSON v1.3) includes `working_memory`, `episodic_memory`, `triples`, and `canonical_facts`, but does NOT include bridge-managed `bridge_shared_keys.db` (key slots/history). Use the host's coordinated snapshot (`mnemosyne-snapshot.service` / `host_snapshot`) for full backups.
+   - `mnemosyne_export` (JSON v1.3) includes `working_memory`, `episodic_memory`, `triples`, and `canonical_facts`. It omits the key registry and revision history. Use the host's coordinated snapshot (`mnemosyne-snapshot.service` / `host_snapshot`) for full backups.
 
 ## 3. Querying Memories & Recording Identifiers
 
+- **Key registration** requires `mnemosyne_shared_remember(key=...)`. Adding `shared_key` or `shared_version` to ordinary metadata cannot create or advance a revision.
 - **Avoid truncation**: Prefer `mnemosyne_recall_full` to retrieve full untruncated content in one call. When using `mnemosyne_recall`, follow up with `mnemosyne_get(memory_id=...)` if `truncated=true`.
 - **Structured lookups**: Use `mnemosyne_shared_get(key=...)` for keyed revisions, `mnemosyne_recall_canonical` for canonical slots (separate from `mnemosyne_recall`; supports `list_categories=true`, `query` + `category`, `offset`/`has_more` paging, and `include_history=true`), `mnemosyne_move_canonical` for atomic category/name renames, `mnemosyne_diagnose` to check resolved `canonical.owner_id` and slot counts, and `mnemosyne_triple_query` / `mnemosyne_graph_query` for knowledge graph queries.
 - **Query phrasing**: In hybrid recall, prefer space-separated technical keywords, identifiers, service names, or hostnames rather than particle-heavy full sentences.

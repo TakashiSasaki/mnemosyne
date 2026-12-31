@@ -994,7 +994,30 @@ func (b *Bridge) executeSharedRemember(ctx context.Context, req *mcp.CallToolReq
 		return jsonToolResult(v.payload, false), "ok", nil
 	}
 
-	// 8B. Keyed path (Priority 3: idempotent upsert, single active entry per key, optimistic concurrency)
+	// 8B. The unified Core owns the version, CAS checks and retirement. One
+	// call covers the complete mutation, including an idempotent no-op.
+	updatedBy := author
+	if updatedByFooter != "" {
+		updatedBy = updatedByFooter
+	}
+	if b.coreSharedKeys {
+		delete(metaObj, "shared_key")
+		delete(metaObj, "shared_version")
+		coreArgs := map[string]any{
+			"key": key, "content": surfaceContent, "body": trimmed, "kind": kind,
+			"importance": importance, "veracity": veracity, "metadata": metaObj,
+			"author": author, "updated_by": updatedBy,
+		}
+		if expectedVer != nil {
+			coreArgs["expected_version"] = *expectedVer
+		}
+		if expectedMemID != "" {
+			coreArgs["expected_memory_id"] = expectedMemID
+		}
+		return b.callCoreShared(ctx, toolName, coreArgs, req.Params.Meta, buildSuccessPayload)
+	}
+
+	// 8C. Legacy keyed path with a bridge-managed key store.
 	if b.sharedStore == nil {
 		return structuredRejectionResult(toolName, "error", "SHARED_STORE_UNAVAILABLE", "",
 			"shared surface store is not configured", true, nil), "tool_error", nil
@@ -1077,10 +1100,6 @@ func (b *Bridge) executeSharedRemember(ctx context.Context, req *mcp.CallToolReq
 	var nextVer int
 	revStatus := "created"
 	writtenBy := author
-	updatedBy := author
-	if updatedByFooter != "" {
-		updatedBy = updatedByFooter
-	}
 	nowStr := time.Now().UTC().Format(time.RFC3339)
 	createdAt := nowStr
 
@@ -1756,6 +1775,14 @@ func formatVerifiedUnifiedMemoryMap(slot *sharedKeySlot, v unifiedSlotVerificati
 // callUnifiedGetByKey handles key lookups for both mnemosyne_shared_get and intercepted mnemosyne_get
 // in --unify-shared-to-default mode without mutating the key index on read.
 func (b *Bridge) callUnifiedGetByKey(ctx context.Context, toolName, key string, includeHistory bool, includeContent bool, meta mcp.Meta) (*mcp.CallToolResult, string, error) {
+	if b.coreSharedKeys {
+		if _, keyErr := validateSharedKey(key); keyErr != "" {
+			return structuredRejectionResult(toolName, "error", "INVALID_KEY", "key", keyErr, false, nil), "rejected_precheck", nil
+		}
+		return b.callCoreShared(ctx, toolName, map[string]any{
+			"key": key, "include_history": includeHistory, "include_content": includeContent,
+		}, meta, nil)
+	}
 	if b.sharedStore == nil {
 		return structuredRejectionResult(toolName, "error", "SHARED_STORE_UNAVAILABLE", "",
 			"shared surface store is not configured", false, nil), "tool_error", nil
