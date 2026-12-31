@@ -117,6 +117,10 @@ _OMITTED_EXPORT_GUIDANCE = {
     "consolidated_facts": "Veracity consolidation output is not included; rerun consolidation after restore.",
     "conflicts": "Veracity conflict history is not included; rerun consolidation after restore.",
     "memory_events": "Sync events are omitted unless export uses --include-sync-events.",
+    "shared_revisions": (
+        "Portable JSON omits shared key bindings and revision history. "
+        "Use a coordinated snapshot or the host daily backup for a full restore."
+    ),
 }
 
 
@@ -598,7 +602,8 @@ class Mnemosyne:
                  trust_tier: str = None,
                  memory_type: str = None,
                  dedupe: bool = True,
-                 _write_kind: object = "public") -> Optional[str]:
+                 _write_kind: object = "public",
+                 _pin_on_insert: bool = False) -> Optional[str]:
         """
         Store a memory directly to SQLite.
         Writes to both BEAM working_memory and legacy memories table.
@@ -691,6 +696,7 @@ class Mnemosyne:
                 _write_kind=_write_kind,
                 _write_policy=policy,
                 _write_policy_content=content,
+                _pin_on_insert=_pin_on_insert,
             )
             if memory_id is None:
                 return None
@@ -946,6 +952,10 @@ class Mnemosyne:
                 )
                 self.conn.commit()
                 result = self.beam.forget_working(memory_id)
+            if result:
+                from mnemosyne.host_shared import retire_deleted
+
+                retire_deleted(self.conn, memory_id)
         # Emit after _deferred_commits finalizes, and defer past a
         # caller-owned transaction. A missing/unauthorized episodic row must
         # not publish a successful invalidation.

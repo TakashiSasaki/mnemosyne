@@ -7575,6 +7575,8 @@ class BeamMemory:
     def _find_duplicate(self, content: str) -> Optional[str]:
         """Check for active exact content in working_memory for this session.
         Returns the existing memory_id if found, else None."""
+        from mnemosyne.host_shared import is_current_memory
+
         cursor = self.conn.cursor()
         now = datetime.now(timezone.utc).isoformat()
         cursor.execute("""
@@ -7582,10 +7584,13 @@ class BeamMemory:
             WHERE session_id = ? AND content = ?
               AND superseded_by IS NULL
               AND (valid_until IS NULL OR julianday(valid_until) > julianday(?))
-            LIMIT 1
         """, (self.session_id, content, now))
-        row = cursor.fetchone()
-        return row["id"] if row else None
+        # A regular write must not adopt an ID that a future keyed revision
+        # can retire. Keep looking if a separate ordinary copy also exists.
+        for row in cursor:
+            if not is_current_memory(self.conn, row["id"]):
+                return row["id"]
+        return None
 
     def _emit_event(self, event_type, memory_id: str, content: str = None,
                     source: str = None, importance: float = None,
@@ -7624,7 +7629,8 @@ class BeamMemory:
                  author_type: str = None,
                  _write_kind: object = "public",
                  _write_policy=None,
-                 _write_policy_content: Optional[str] = None) -> Optional[str]:
+                 _write_policy_content: Optional[str] = None,
+                 _pin_on_insert: bool = False) -> Optional[str]:
         """Store into working_memory. Deduplicates exact content matches.
 
         When called from the legacy-compatible Mnemosyne.remember() path,
@@ -7800,12 +7806,13 @@ class BeamMemory:
                 cursor.execute("""
                     INSERT INTO working_memory
                     (id, content, source, timestamp, session_id, importance, metadata_json, valid_until, scope,
-                     author_id, author_type, channel_id, veracity, memory_type, trust_tier)
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                     author_id, author_type, channel_id, veracity, memory_type, trust_tier, pinned)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     ON CONFLICT(id) DO NOTHING
                 """, (memory_id, content, source, timestamp, self.session_id, importance,
                       json.dumps(metadata or {}), valid_until, scope,
-                      _write_author_id, _write_author_type, self.channel_id, veracity, memory_type, trust_tier))
+                      _write_author_id, _write_author_type, self.channel_id, veracity, memory_type, trust_tier,
+                      int(_pin_on_insert)))
                 if cursor.rowcount == 0:
                     raise MemoryIdConflictError("Working-memory ID is already in use")
 
